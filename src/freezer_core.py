@@ -2720,9 +2720,12 @@ class FreezerController:
         )
 
         self.paused: bool = False
-        self.tracked_windows: dict[int, str] = {}  # pid -> resource_class
+        self.tracked_windows: dict[int, str] = {}  # legacy pid -> resource_class mirror
+        self._tracked_window_entries: dict[str, tuple[int, str]] = {}  # window_id -> (pid, class)
         self.visible_pids: set[int] = set()
+        self.visible_window_classes: set[str] = set()
         self.other_monitor_fullscreen_pids: set[int] = set()
+        self.other_monitor_fullscreen_classes: set[str] = set()
         self.visible_fullscreen_classes: set[str] = set()
         self.focused_pid: int | None = None
         self.focused_class: str = ""
@@ -2790,7 +2793,9 @@ class FreezerController:
             protected: set[str] = set()
             if new_cfg.skip_visible_windows:
                 protected |= self._visible_window_units()
-            if new_cfg.keep_other_monitor_fullscreen and self.other_monitor_fullscreen_pids:
+            if new_cfg.keep_other_monitor_fullscreen and (
+                self.other_monitor_fullscreen_pids or self.other_monitor_fullscreen_classes
+            ):
                 protected |= self._other_monitor_fullscreen_units()
             if new_cfg.skip_fuse_mounts:
                 for unit_name in list(self.frozen_units):
@@ -2990,12 +2995,41 @@ class FreezerController:
                 matched.add(cand)
         return sorted(matched)
 
-    def on_window_tracked(self, pid: int, resource_class: str) -> None:
-        if pid <= 0 or not resource_class.strip():
-            return
-        self.tracked_windows[pid] = resource_class.strip()
+    def _sync_tracked_windows_mirror(self) -> None:
+        self.tracked_windows = {
+            pid: cls for pid, cls in self._tracked_window_entries.values() if pid > 0 and cls
+        }
 
-    def on_window_closed(self, pid: int) -> None:
+    def on_window_tracked(self, pid: int, resource_class: str, window_id: str = "") -> None:
+        cleaned_cls = resource_class.strip()
+        cleaned_id = window_id.strip()
+        if not cleaned_cls:
+            return
+        if pid <= 0 and not cleaned_id:
+            return
+        key = cleaned_id or f"pid:{pid}"
+        self._tracked_window_entries[key] = (int(pid), cleaned_cls)
+        if pid > 0:
+            self.tracked_windows[int(pid)] = cleaned_cls
+
+    def on_window_closed(self, pid: int, window_id: str = "") -> None:
+        cleaned_id = window_id.strip()
+        if cleaned_id:
+            removed = self._tracked_window_entries.pop(cleaned_id, None)
+            removed_pid = removed[0] if removed is not None else int(pid)
+            still_has_pid = removed_pid > 0 and any(
+                p == removed_pid for p, _ in self._tracked_window_entries.values()
+            )
+            if removed_pid > 0 and not still_has_pid:
+                self.tracked_windows.pop(removed_pid, None)
+                self.visible_pids.discard(removed_pid)
+                self.other_monitor_fullscreen_pids.discard(removed_pid)
+            elif removed_pid > 0:
+                self._sync_tracked_windows_mirror()
+            return
+
+        for key in [k for k, (p, _) in self._tracked_window_entries.items() if p == pid]:
+            self._tracked_window_entries.pop(key, None)
         self.tracked_windows.pop(pid, None)
         self.visible_pids.discard(pid)
         self.other_monitor_fullscreen_pids.discard(pid)
@@ -3296,15 +3330,58 @@ class FreezerController:
                     units.add(sibling)
         return units, True
 
-    def on_visible_windows_changed(self, pids: list[int] | set[int]) -> None:
-        """Update set of currently visible on-screen window PIDs (for side-by-side guard)."""
-        self.visible_pids = {int(p) for p in pids if int(p) > 0}
-        self._postpone_streaks.clear()
+    @staticmethod
+    def _parse_window_items(items: Any) -> tuple[set[int], set[str]]:
+        pids: set[int] = set()
+        classes: set[str] = set()
+        for item in items:
+            if isinstance(item, dict):
+                raw_pid = item.get("pid", 0)
+                if isinstance(raw_pid, (int, float)) and not isinstance(raw_pid, bool):
+                    p = int(raw_pid)
+                    if p > 0:
+                        pids.add(p)
+                raw_cls = item.get("class") or item.get("resource_class") or ""
+                cls_str = str(raw_cls).strip()
+                if cls_str:
+                    classes.add(cls_str)
+            elif isinstance(item, (int, float)) and not isinstance(item, bool):
+                p = int(item)
+                if p > 0:
+                    pids.add(p)
+        return pids, classes
+
+    def _resolve_units_for_pids_and_classes(
+        self, pids: set[int], classes: set[str]
+    ) -> set[str]:
+        units: set[str] = set()
+        pool = (
+            set(self.backend.list_running_scopes())
+            | set(self.frozen_units)
+            | set(self.dry_run_frozen_units)
+        )
+        for pid in list(pids):
+            u = self.backend.get_unit_by_pid(pid)
+            if u:
+                units.add(u)
+                for sibling in self._matching_app_units(u, pool=pool):
+                    units.add(sibling)
+        for cls in list(classes):
+            for sibling in self._matching_app_units(None, cls, pool=pool):
+                units.add(sibling)
+        return units
+
+    def on_visible_windows_changed(self, items: Any) -> None:
+        """Update set of currently visible on-screen window PIDs/classes (for side-by-side guard)."""
+        pids, classes = self._parse_window_items(items)
+        self.visible_pids = pids
+        self.visible_window_classes = classes
         if self.paused or not self.effective_config.skip_visible_windows:
             return
+        self._postpone_streaks.clear()
         vis_units = self._visible_window_units()
-        for unit_name in list(self.frozen_units | self.dry_run_frozen_units):
-            if unit_name in vis_units:
+        for unit_name in sorted(vis_units):
+            if self._is_unit_frozen_live(unit_name):
                 self._cancel_timer(unit_name)
                 self._thaw_unit(unit_name, reason="became_visible")
         if self._has_focus_event:
@@ -3312,11 +3389,13 @@ class FreezerController:
 
     def on_monitor_state_changed(
         self,
-        other_monitor_full_pids: list[int] | set[int],
+        other_monitor_full: Any,
         fullscreen_classes: list[str] | set[str],
     ) -> None:
-        """Update multi-monitor top fullscreen/maximized PIDs and active fullscreen classes."""
-        self.other_monitor_fullscreen_pids = {int(p) for p in other_monitor_full_pids if int(p) > 0}
+        """Update multi-monitor top fullscreen/maximized windows and active fullscreen classes."""
+        pids, classes = self._parse_window_items(other_monitor_full)
+        self.other_monitor_fullscreen_pids = pids
+        self.other_monitor_fullscreen_classes = classes
         self.visible_fullscreen_classes = {
             str(c).strip().lower() for c in fullscreen_classes if str(c).strip()
         }
@@ -3325,20 +3404,18 @@ class FreezerController:
             return
         if self.effective_config.keep_other_monitor_fullscreen:
             other_units = self._other_monitor_fullscreen_units()
-            for unit_name in list(self.frozen_units | self.dry_run_frozen_units):
-                if unit_name in other_units:
+            for unit_name in sorted(other_units):
+                if self._is_unit_frozen_live(unit_name):
                     self._cancel_timer(unit_name)
                     self._thaw_unit(unit_name, reason="other_monitor_fullscreen")
         if self._has_focus_event:
             self._reconcile_background_units()
 
     def _other_monitor_fullscreen_units(self) -> set[str]:
-        units: set[str] = set()
-        for pid in self.other_monitor_fullscreen_pids:
-            unit = self.backend.get_unit_by_pid(pid)
-            if unit:
-                units.add(unit)
-        return units
+        return self._resolve_units_for_pids_and_classes(
+            self.other_monitor_fullscreen_pids,
+            self.other_monitor_fullscreen_classes,
+        )
 
     def on_focus_changed(self, pid: int, resource_class: str, is_fullscreen: bool) -> None:
         cleaned_class = resource_class.strip()
@@ -3444,20 +3521,20 @@ class FreezerController:
         return self.effective_config.get_app_delay(cls, unit_name)
 
     def _open_window_units(self) -> set[str]:
-        units: set[str] = set()
-        for pid in list(set(self.tracked_windows) | set(self.visible_pids)):
-            u = self.backend.get_unit_by_pid(pid)
-            if u:
-                units.add(u)
-        return units
+        pids = set(self.tracked_windows) | set(self.visible_pids)
+        classes = set(self.visible_window_classes)
+        for p, cls in self._tracked_window_entries.values():
+            if p > 0:
+                pids.add(p)
+            if cls:
+                classes.add(cls)
+        return self._resolve_units_for_pids_and_classes(pids, classes)
 
     def _visible_window_units(self) -> set[str]:
-        units: set[str] = set()
-        for pid in list(self.visible_pids):
-            u = self.backend.get_unit_by_pid(pid)
-            if u:
-                units.add(u)
-        return units
+        return self._resolve_units_for_pids_and_classes(
+            self.visible_pids,
+            self.visible_window_classes,
+        )
 
     def _reconcile_background_units(self) -> None:
         """Evaluate every allowlisted background unit using its effective mode & delay."""
@@ -3516,10 +3593,23 @@ class FreezerController:
         candidates: dict[str, str] = {}
         stale_pids: list[int] = []
 
+        tracked_pairs: list[tuple[int, str]] = list(self._tracked_window_entries.values())
+        seen_pids = {p for p, _ in tracked_pairs if p > 0}
         for pid, cls in list(self.tracked_windows.items()):
-            unit = self.backend.get_unit_by_pid(pid)
+            if pid not in seen_pids:
+                tracked_pairs.append((pid, cls))
+
+        running_pool = set(self.backend.list_running_scopes())
+        for pid, cls in tracked_pairs:
+            unit = self.backend.get_unit_by_pid(pid) if pid > 0 else None
             if not unit:
-                stale_pids.append(pid)
+                matched = self._matching_app_units(None, cls, pool=running_pool) if cls else []
+                if matched:
+                    for m in matched:
+                        if self.is_unit_eligible(m, cls):
+                            candidates[m] = cls
+                elif pid > 0:
+                    stale_pids.append(pid)
                 continue
             if self.is_unit_eligible(unit, cls):
                 candidates[unit] = cls
@@ -3527,6 +3617,8 @@ class FreezerController:
         for pid in stale_pids:
             self.tracked_windows.pop(pid, None)
             self.visible_pids.discard(pid)
+            for k in [k for k, (p, _) in self._tracked_window_entries.items() if p == pid]:
+                self._tracked_window_entries.pop(k, None)
 
         # Also discover allowlisted app-* units started before the daemon launched.
         for scope in self.backend.list_running_scopes():
@@ -3708,7 +3800,9 @@ class FreezerController:
                 unit_name, resource_class, "hosts active FUSE mount (AppImage/FUSE)"
             )
 
-        if eff.keep_other_monitor_fullscreen and self.other_monitor_fullscreen_pids:
+        if eff.keep_other_monitor_fullscreen and (
+            self.other_monitor_fullscreen_pids or self.other_monitor_fullscreen_classes
+        ):
             other_mon_set = self._other_monitor_fullscreen_units()
             if unit_name in other_mon_set:
                 return self._postpone_unit(unit_name, resource_class, "fullscreen on other monitor")

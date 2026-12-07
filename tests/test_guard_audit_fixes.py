@@ -1073,5 +1073,70 @@ class TestPhase1CDBusWakeAndDoctor(unittest.TestCase):
             self.assertEqual(mon_checks[0].status, "warn")
             self.assertIn("disconnected", mon_checks[0].detail)
 
+
+class TestPhase2CoreTrackingAndVisibility(unittest.TestCase):
+    def test_window_id_tracking_prevents_flatpak_container_pid_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, be, _sched, _store = _make_controller(
+                tmp, allowlist=("discord", "obsidian"), dry_run=False
+            )
+            u_disc = "app-flatpak-com.discordapp.Discord-101.scope"
+            u_obs = "app-flatpak-md.obsidian.Obsidian-102.scope"
+            be.register_app(101, u_disc)
+            be.register_app(102, u_obs)
+
+            # Both Flatpak XWayland apps report container PID 2
+            ctrl.on_window_tracked(2, "discord", window_id="win-discord")
+            ctrl.on_window_tracked(2, "obsidian", window_id="win-obsidian")
+            self.assertEqual(ctrl._open_window_units(), {u_disc, u_obs})
+
+            # Closing Discord must NOT remove Obsidian even though both had pid=2
+            ctrl.on_window_closed(2, window_id="win-discord")
+            self.assertEqual(ctrl._open_window_units(), {u_obs})
+
+    def test_visible_and_other_monitor_resolve_flatpak_xwayland_by_class_and_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, be, _sched, _store = _make_controller(
+                tmp,
+                allowlist=("discord",),
+                skip_visible_windows=True,
+                keep_other_monitor_fullscreen=True,
+                dry_run=False,
+            )
+            u_svc = "app-com.discordapp.Discord@aabbccdd11223344.service"
+            u_scope1 = "app-flatpak-com.discordapp.Discord-101.scope"
+            u_scope2 = "app-flatpak-com.discordapp.Discord-102.scope"
+            for pid, u in [(100, u_svc), (101, u_scope1), (102, u_scope2)]:
+                be.register_app(pid, u)
+                ctrl.frozen_units.add(u)
+                be.freezer_state[u] = "frozen"
+
+            # Enriched visible payload with container PID 2 + class "discord" thaws ALL siblings
+            ctrl.on_visible_windows_changed([{"pid": 2, "class": "discord"}])
+            for u in (u_svc, u_scope1, u_scope2):
+                self.assertNotIn(u, ctrl.frozen_units)
+                self.assertIn(u, be.thaw_calls)
+
+            # Same for other-monitor fullscreen payload
+            be.thaw_calls.clear()
+            for u in (u_svc, u_scope1, u_scope2):
+                ctrl.frozen_units.add(u)
+                be.freezer_state[u] = "frozen"
+            ctrl.on_monitor_state_changed([{"pid": 2, "class": "discord"}], ["discord"])
+            for u in (u_svc, u_scope1, u_scope2):
+                self.assertNotIn(u, ctrl.frozen_units)
+                self.assertIn(u, be.thaw_calls)
+
+    def test_on_visible_windows_changed_does_not_clear_postpone_streaks_when_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, be, _sched, _store = _make_controller(
+                tmp, allowlist=("discord",), skip_visible_windows=False, dry_run=False
+            )
+            u_scope = "app-discord-101.scope"
+            be.register_app(101, u_scope)
+            ctrl._postpone_streaks[u_scope] = 3
+            ctrl.on_visible_windows_changed([200])
+            self.assertEqual(ctrl._postpone_streaks.get(u_scope), 3)
+
 if __name__ == "__main__":
     unittest.main()

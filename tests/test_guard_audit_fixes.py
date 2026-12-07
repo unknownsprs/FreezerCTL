@@ -623,5 +623,209 @@ class TestPhase1BKWinAndDaemonRestore(unittest.TestCase):
         self.assertIn("OnFocusChanged", methods)
         self.assertIn("OnVisibleWindowsChanged", methods)
 
+
+class TestPhase1CTrayCore(unittest.TestCase):
+    def test_tray_units_expands_flatpak_proxy_unit_to_sibling_scope(self) -> None:
+        class _FakeTray:
+            def __init__(self, pids: set[int], avail: bool = True) -> None:
+                self.pids = set(pids)
+                self.avail = avail
+
+            def get_tray_snapshot(self) -> tuple[set[int], bool]:
+                return set(self.pids), self.avail
+
+            def get_tray_pids(self) -> set[int]:
+                return set(self.pids)
+
+            def is_available(self) -> bool:
+                return self.avail
+
+            def invalidate(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            be = FakeSystemdBackend()
+            u_svc = "app-com.discordapp.Discord@aabbccdd11223344.service"
+            u_scope = "app-flatpak-com.discordapp.Discord-101.scope"
+            be.register_app(50, u_svc)  # xdg-dbus-proxy lives here
+            be.register_app(101, u_scope)  # Discord processes live here
+            ctrl = FreezerController(
+                config=Config(allowlist=("discord",), dry_run=False),
+                backend=be,
+                audio_inspector=FakeAudioInspector(),
+                state_store=StateStore(Path(tmp) / "state"),
+                scheduler=FakeScheduler(),
+                tray_inspector=_FakeTray({50}, True),
+            )
+            units, avail = ctrl._tray_units()
+            self.assertTrue(avail)
+            self.assertEqual(units, {u_svc, u_scope})
+
+    def test_skip_tray_only_apps_not_bypassed_when_zero_open_windows(self) -> None:
+        class _FakeTray:
+            def get_tray_snapshot(self) -> tuple[set[int], bool]:
+                return {101}, True
+
+            def get_tray_pids(self) -> set[int]:
+                return {101}
+
+            def is_available(self) -> bool:
+                return True
+
+            def invalidate(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            be = FakeSystemdBackend()
+            u_scope = "app-flatpak-com.discordapp.Discord-101.scope"
+            be.register_app(101, u_scope)
+            sched = FakeScheduler()
+            ctrl = FreezerController(
+                config=Config(
+                    allowlist=("discord",),
+                    trigger_mode="unfocused",
+                    debounce_seconds=3,
+                    skip_if_playing_audio=False,
+                    skip_if_busy=False,
+                    skip_if_inhibited=False,
+                    skip_tray_only_apps=True,
+                    dry_run=False,
+                ),
+                backend=be,
+                audio_inspector=FakeAudioInspector(),
+                state_store=StateStore(Path(tmp) / "state"),
+                scheduler=sched,
+                tray_inspector=_FakeTray(),
+            )
+            # Last window closed to tray -> tracked_windows is now empty!
+            ctrl.on_window_tracked(101, "discord")
+            ctrl.on_window_closed(101)
+            ctrl.on_focus_changed(0, "", False)
+            sched.advance(5)
+            self.assertNotIn(u_scope, ctrl.frozen_units)
+            self.assertEqual(ctrl.postponed_units.get(u_scope), "closed to system tray")
+
+    def test_tray_units_atomic_snapshot_prevents_ttl_expiry_fail_open(self) -> None:
+        from freezer_core import LinuxTrayInspector
+
+        class _FlakyBus:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def call_sync(self, *_args: Any, **_kwargs: Any) -> Any:
+                self.calls += 1
+                if self.calls == 1:
+                    return _FakeVariant(([":1.50/StatusNotifierItem"],))
+                if self.calls == 2:
+                    return _FakeVariant((101,))
+                raise RuntimeError("StatusNotifierWatcher vanished")
+
+        insp = object.__new__(LinuxTrayInspector)
+        insp._bus = _FlakyBus()
+        insp._cache_ttl = 0.2
+        insp._Gio = type("_G", (), {"DBusCallFlags": type("_F", (), {"NONE": 0})})()
+        insp._GLib = _FakeGLib()
+        insp._cached_pids = set()
+        insp._cache_ts = 0.0
+        insp._available = False
+        insp._non_blocking = False
+        insp._lock = __import__("threading").Lock()
+        insp._refreshing = False
+
+        pids1, avail1 = insp.get_tray_snapshot()
+        self.assertTrue(avail1)
+        self.assertEqual(pids1, {101})
+
+        # Force TTL expiry and verify failure returns (set(), False) atomically
+        insp.invalidate()
+        pids2, avail2 = insp.get_tray_snapshot()
+        self.assertFalse(avail2)
+        self.assertEqual(pids2, set())
+
+    def test_keep_awake_fails_safe_when_tray_watcher_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            be = FakeSystemdBackend()
+            u_scope = "app-discord-101.scope"
+            be.register_app(101, u_scope)
+            be.register_app(200, "app-kitty-200.scope")
+            sched = FakeScheduler()
+            # Default NoOpTrayInspector returns available=False
+            ctrl = FreezerController(
+                config=Config(
+                    allowlist=("discord",),
+                    trigger_mode="unfocused",
+                    debounce_seconds=3,
+                    skip_if_playing_audio=False,
+                    skip_if_busy=False,
+                    skip_if_inhibited=False,
+                    skip_tray_only_apps=True,
+                    ipc_guard_mode="keep_awake",
+                    dry_run=False,
+                ),
+                backend=be,
+                audio_inspector=FakeAudioInspector(),
+                state_store=StateStore(Path(tmp) / "state"),
+                scheduler=sched,
+            )
+            ctrl.on_window_tracked(101, "discord")
+            ctrl.on_focus_changed(200, "kitty", False)
+            sched.advance(5)
+            self.assertNotIn(u_scope, ctrl.frozen_units)
+            self.assertIn("tray watcher unavailable", ctrl.postponed_units.get(u_scope, ""))
+
+    def test_tray_wake_cancels_pending_timer_and_thaws_siblings_and_xembed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            be = FakeSystemdBackend()
+            u_svc = "app-com.discordapp.Discord@aabbccdd11223344.service"
+            u_scope = "app-flatpak-com.discordapp.Discord-101.scope"
+            be.register_app(50, u_svc)
+            be.register_app(101, u_scope)
+            be.register_app(200, "app-kitty-200.scope")
+            sched = FakeScheduler()
+            ctrl = FreezerController(
+                config=Config(
+                    allowlist=("discord",),
+                    trigger_mode="unfocused",
+                    debounce_seconds=10,
+                    skip_if_playing_audio=False,
+                    skip_if_busy=False,
+                    skip_if_inhibited=False,
+                    skip_tray_only_apps=False,
+                    dry_run=False,
+                ),
+                backend=be,
+                audio_inspector=FakeAudioInspector(),
+                state_store=StateStore(Path(tmp) / "state"),
+                scheduler=sched,
+            )
+
+            # (a) Pending debounce timer (NOT frozen yet): tray click cancels timer & sets cooldown
+            ctrl.on_focus_changed(200, "kitty", False)
+            self.assertIn(u_scope, ctrl._pending_timers)
+            ctrl.on_tray_or_dbus_wake(u_svc, "dbus:StatusNotifierItem.Activate", is_launch=False)
+            self.assertNotIn(u_scope, ctrl._pending_timers)
+            self.assertIn(u_scope, ctrl._ipc_cooldown_until)
+
+            # (b) Flatpak launcher unit woken while sibling scope is frozen -> thaws sibling scope!
+            ctrl.frozen_units.add(u_scope)
+            be.freezer_state[u_scope] = "frozen"
+            woken = ctrl.on_tray_or_dbus_wake(
+                u_svc, "dbus:StatusNotifierItem.Activate", is_launch=False
+            )
+            self.assertIn(u_scope, woken)
+            self.assertNotIn(u_scope, ctrl.frozen_units)
+
+            # (c) XEmbed proxy click wakes frozen allowlisted app
+            ctrl.frozen_units.add(u_scope)
+            be.freezer_state[u_scope] = "frozen"
+            woken_x = ctrl.on_tray_or_dbus_wake(
+                "plasma-xembedsniproxy.service",
+                "dbus:StatusNotifierItem.Activate",
+                is_launch=False,
+                is_xembed_proxy=True,
+            )
+            self.assertIn(u_scope, woken_x)
+            self.assertNotIn(u_scope, ctrl.frozen_units)
+
 if __name__ == "__main__":
     unittest.main()

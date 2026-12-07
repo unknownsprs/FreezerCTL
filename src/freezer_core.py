@@ -1163,6 +1163,9 @@ class NoOpResourceInspector:
 
 
 class NoOpTrayInspector:
+    def get_tray_snapshot(self) -> tuple[set[int], bool]:
+        return set(), False
+
     def get_tray_pids(self) -> set[int]:
         return set()
 
@@ -1424,9 +1427,18 @@ def read_proc_net_sockets() -> tuple[dict[int, tuple[int, int, int]], dict[int, 
 class LinuxTrayInspector:
     """Resolves active KDE Plasma system tray items via org.kde.StatusNotifierWatcher."""
 
-    def __init__(self, session_bus: Any | None = None, cache_ttl: float = 2.5) -> None:
+    def __init__(
+        self,
+        session_bus: Any | None = None,
+        cache_ttl: float = 2.5,
+        *,
+        non_blocking: bool = False,
+    ) -> None:
         self._bus = session_bus
         self._cache_ttl = max(0.2, float(cache_ttl))
+        self._non_blocking = bool(non_blocking)
+        self._lock = threading.Lock()
+        self._refreshing: bool = False
         self._Gio: Any | None = None
         self._GLib: Any | None = None
         self._cached_pids: set[int] = set()
@@ -1446,24 +1458,19 @@ class LinuxTrayInspector:
             self._bus = None
 
     def invalidate(self) -> None:
-        self._cache_ts = 0.0
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                self._cache_ts = 0.0
+        else:
+            self._cache_ts = 0.0
 
-    def is_available(self) -> bool:
-        if self._cache_ts == 0.0 or (time.monotonic() - self._cache_ts) >= self._cache_ttl:
-            self.get_tray_pids()
-        return self._available
-
-    def get_tray_pids(self) -> set[int]:
-        now = time.monotonic()
-        if self._cache_ts > 0.0 and (now - self._cache_ts) < self._cache_ttl:
-            return set(self._cached_pids)
+    def _query_tray_sync(self) -> tuple[set[int], bool]:
         if self._bus is None or self._Gio is None or self._GLib is None:
-            self._available = False
-            self._cached_pids = set()
-            self._cache_ts = now
-            return set()
+            return set(), False
 
         pids: set[int] = set()
+        available = False
         try:
             res = self._bus.call_sync(
                 STATUS_NOTIFIER_WATCHER_NAME,
@@ -1479,7 +1486,7 @@ class LinuxTrayInspector:
                 None,
             )
             items = res.unpack()[0]
-            self._available = True
+            available = True
             seen_services: set[str] = set()
             for raw_item in items:
                 item_str = str(raw_item).strip()
@@ -1508,11 +1515,60 @@ class LinuxTrayInspector:
                     continue
         except Exception as exc:
             LOGGER.debug("StatusNotifierWatcher query failed: %s", exc)
-            self._available = False
+            return set(), False
+        return pids, available
 
-        self._cached_pids = pids
-        self._cache_ts = now
-        return set(pids)
+    def _bg_refresh(self) -> None:
+        try:
+            pids, avail = self._query_tray_sync()
+            end_ts = time.monotonic()
+            with self._lock:
+                self._cached_pids = pids
+                self._available = avail
+                self._cache_ts = end_ts
+        finally:
+            with self._lock:
+                self._refreshing = False
+
+    def get_tray_snapshot(self) -> tuple[set[int], bool]:
+        """Atomically return (tray_pids, watcher_available) from a single cache view."""
+        now = time.monotonic()
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._lock = lock
+        non_blocking = bool(getattr(self, "_non_blocking", False))
+
+        with lock:
+            if self._cache_ts > 0.0 and (now - self._cache_ts) < self._cache_ttl:
+                return set(self._cached_pids), self._available
+            if non_blocking:
+                snap = (set(self._cached_pids), self._available)
+                if not getattr(self, "_refreshing", False):
+                    self._refreshing = True
+                    threading.Thread(
+                        target=self._bg_refresh,
+                        name="freezer-tray-refresh",
+                        daemon=True,
+                    ).start()
+                return snap
+
+        pids, avail = self._query_tray_sync()
+        end_ts = time.monotonic()
+        with lock:
+            self._cached_pids = pids
+            self._available = avail
+            self._cache_ts = end_ts
+            return set(self._cached_pids), self._available
+
+    def is_available(self) -> bool:
+        if self._cache_ts == 0.0 or (time.monotonic() - self._cache_ts) >= self._cache_ttl:
+            self.get_tray_pids()
+        return self._available
+
+    def get_tray_pids(self) -> set[int]:
+        pids, _ = self.get_tray_snapshot()
+        return pids
 
 
 class LinuxIpcSocketInspector:
@@ -3054,7 +3110,7 @@ class FreezerController:
             ts + cooldown,
         )
         self._cancel_timer(unit)
-        if unit in self.frozen_units or unit in self.dry_run_frozen_units:
+        if self._is_unit_frozen_live(unit):
             LOGGER.info(
                 "Waking frozen unit %s due to %s (grace=%ds)",
                 unit,
@@ -3090,7 +3146,7 @@ class FreezerController:
         )
         self._cancel_timer(unit)
         self.postponed_units.pop(unit, None)
-        if unit in self.frozen_units or unit in self.dry_run_frozen_units:
+        if self._is_unit_frozen_live(unit):
             LOGGER.info(
                 "App launch wake (%s) for frozen unit %s; thawing immediately (grace=%ds)",
                 cleaned_reason,
@@ -3184,14 +3240,60 @@ class FreezerController:
                 woken.append(unit_name)
         return woken
 
+    def on_tray_or_dbus_wake(
+        self,
+        unit_name: str,
+        reason: str,
+        *,
+        is_launch: bool,
+        is_xembed_proxy: bool = False,
+        now: float | None = None,
+    ) -> list[str]:
+        """Wake target unit(s) (plus Flatpak/Zypak siblings & XEmbed fallback) on tray/D-Bus calls."""
+        cleaned_unit = unit_name.strip()
+        xembed = is_xembed_proxy or ("xembedsniproxy" in cleaned_unit.lower())
+        targets: list[str] = []
+        if xembed:
+            pool = (
+                set(self.frozen_units)
+                | set(self.dry_run_frozen_units)
+                | {k for k in self._pending_timers if k != self.FULLSCREEN_TIMER_KEY}
+            )
+            targets = sorted(u for u in pool if u and not is_denylisted(u))
+        elif cleaned_unit:
+            targets = self._matching_app_units(cleaned_unit)
+
+        woken: list[str] = []
+        for target in targets:
+            if is_launch:
+                if self.on_app_launch_wake(target, reason, now=now):
+                    woken.append(target)
+            else:
+                if self.on_ipc_wake(target, reason, now=now):
+                    woken.append(target)
+        return woken
+
     def _tray_units(self) -> tuple[set[str], bool]:
-        if not self.tray_inspector.is_available():
+        snap_fn = getattr(self.tray_inspector, "get_tray_snapshot", None)
+        if callable(snap_fn):
+            pids, avail = snap_fn()
+        else:
+            avail = bool(self.tray_inspector.is_available())
+            pids = self.tray_inspector.get_tray_pids() if avail else set()
+        if not avail:
             return set(), False
         units: set[str] = set()
-        for pid in self.tray_inspector.get_tray_pids():
+        pool = (
+            set(self.backend.list_running_scopes())
+            | set(self.frozen_units)
+            | set(self.dry_run_frozen_units)
+        )
+        for pid in pids:
             unit = self.backend.get_unit_by_pid(pid)
             if unit:
                 units.add(unit)
+                for sibling in self._matching_app_units(unit, pool=pool):
+                    units.add(sibling)
         return units, True
 
     def on_visible_windows_changed(self, pids: list[int] | set[int]) -> None:
@@ -3626,14 +3728,20 @@ class FreezerController:
             t_set, t_avail = self._tray_units()
             resolved_tray = t_set if t_avail else None
 
-        if eff.skip_tray_only_apps and self._has_focus_event and self.tracked_windows:
+        if eff.skip_tray_only_apps and self._has_focus_event:
             open_set = open_window_units if open_window_units is not None else self._open_window_units()
-            if open_set and unit_name not in open_set:
-                if resolved_tray is None or unit_name in resolved_tray:
+            if resolved_tray is not None:
+                if unit_name not in open_set and unit_name in resolved_tray:
                     return self._postpone_unit(unit_name, resource_class, "closed to system tray")
+            elif self.tracked_windows and open_set and unit_name not in open_set:
+                return self._postpone_unit(unit_name, resource_class, "closed to system tray")
 
         if eff.ipc_guard_mode == "keep_awake":
-            if resolved_tray is not None and unit_name in resolved_tray:
+            if resolved_tray is None:
+                return self._postpone_unit(
+                    unit_name, resource_class, "tray watcher unavailable (keep awake)"
+                )
+            if unit_name in resolved_tray:
                 return self._postpone_unit(unit_name, resource_class, "tray app (keep awake)")
             svc_reason = self.ipc_inspector.unit_has_listening_service(unit_name)
             if svc_reason:

@@ -459,7 +459,7 @@ def _rasterize_icon_to_png(icon_path: Path, size_px: int = 128) -> tuple[bytes, 
         if rsvg:
             try:
                 proc = subprocess.run(
-                    [rsvg, "-w", str(size_px), "-h", str(size_px), "--keep-aspect-ratio", str(icon_path)],
+                    [rsvg, "-w", str(size_px), "-h", str(size_px), "--keep-aspect-ratio", "--", str(icon_path.resolve())],
                     capture_output=True,
                     timeout=3,
                     check=True,
@@ -477,7 +477,7 @@ def _rasterize_icon_to_png(icon_path: Path, size_px: int = 128) -> tuple[bytes, 
                             magick,
                             "-background",
                             "none",
-                            str(icon_path),
+                            str(icon_path.resolve()),
                             "-resize",
                             f"{size_px}x{size_px}",
                             "png:-",

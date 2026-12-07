@@ -34,9 +34,22 @@ if [[ -z "${QDBUS_CMD}" ]] && ! command -v gdbus >/dev/null 2>&1; then
 fi
 
 if ! python3 -c "import gi; gi.require_version('Gio', '2.0'); from gi.repository import Gio, GLib" 2>/dev/null; then
-    echo "Error: PyGObject (python-gobject) is required for session D-Bus support." >&2
+    echo "Error: PyGObject (Gio/GLib) is required for session D-Bus support." >&2
+    if command -v apt-get >/dev/null 2>&1; then
+        echo "Hint: sudo apt install python3-gi gir1.2-glib-2.0" >&2
+    elif command -v dnf >/dev/null 2>&1; then
+        echo "Hint: sudo dnf install python3-gobject" >&2
+    elif command -v zypper >/dev/null 2>&1; then
+        echo "Hint: sudo zypper install python3-gobject" >&2
+    elif command -v pacman >/dev/null 2>&1; then
+        echo "Hint: sudo pacman -S python-gobject" >&2
+    else
+        echo "Hint: install PyGObject (python3-gi / python3-gobject / python-gobject) via your distro's package manager." >&2
+    fi
     exit 1
 fi
+
+PYTHON_BIN="$(command -v python3)"
 
 echo "==> Installing daemon, TUI, monitor, doctor, and CLI..."
 mkdir -p "${LIB_DIR}" "${BIN_DIR}" "${APP_DIR}" "${CONFIG_DIR}" "${SYSTEMD_USER_DIR}"
@@ -72,7 +85,10 @@ fi
 kwriteconfig6 --file kwinrc --group Plugins --key "${KWIN_SCRIPT_ID}Enabled" true
 
 echo "==> Installing systemd user service..."
-install -m 0644 "${SCRIPT_DIR}/systemd/freezerctl.service" "${SYSTEMD_USER_DIR}/freezerctl.service"
+sed "s|^ExecStart=.*|ExecStart=${PYTHON_BIN} %h/.local/lib/freezerctl/freezerctld.py|" \
+    "${SCRIPT_DIR}/systemd/freezerctl.service" \
+    > "${SYSTEMD_USER_DIR}/freezerctl.service"
+chmod 0644 "${SYSTEMD_USER_DIR}/freezerctl.service"
 systemctl --user daemon-reload
 systemctl --user enable freezerctl.service
 systemctl --user restart freezerctl.service

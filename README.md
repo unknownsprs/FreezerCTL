@@ -35,13 +35,13 @@ FreezerCTL is **strictly opt-in** (`allowlist = []` and `dry_run = true` by defa
 
 ## Requirements
 
-- **KDE Plasma 6** (KWin 6, `kpackagetool6`, `kwriteconfig6`, `qdbus6`/`qdbus-qt6`/`gdbus`)
+- **KDE Plasma 6** (KWin 6, `kpackagetool6`, `kwriteconfig6`, and one of `qdbus6`, `qdbus-qt6`, `qdbus`, or `gdbus`)
 - **systemd user session** with **cgroup v2** (`FreezerState` support)
-- **Python 3.11+** with **PyGObject** (`python-gobject` / `python3-gi`)
+- **Python 3.11+** with **PyGObject** (`python3-gi` on Debian/Ubuntu, `python3-gobject` on Fedora/openSUSE, `python-gobject` on Arch)
 - **Optional (recommended):**
   - `pipewire` (`pw-dump`) or `pulseaudio-utils` (`pactl`) for the audio guard
   - `kdialog` for the graphical app picker (`freezerctl pick --tui` works without it)
-  - `python-pillow` for crisp app icons in terminals supporting graphics protocols (Kitty, Sixel, etc.)
+  - **Pillow** (`python3-pil` / `python3-pillow` / `python-pillow`) and **librsvg** (`rsvg-convert`) for crisp app icons in terminals supporting graphics protocols (Kitty, Ghostty, Konsole, Foot, etc.)
 
 ---
 
@@ -123,7 +123,7 @@ The active config lives at `~/.config/freezerctl/config.toml`.
   freezerctl doctor
   journalctl --user -u freezerctl -f
   ```
-- **Reload the KWin 6 script manually:**
+- **Reload the KWin 6 script manually** *(use `qdbus6`, `qdbus-qt6`, or `gdbus` depending on your distro)*:
   ```bash
   qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript freezerctl
   qdbus6 org.kde.KWin /KWin reconfigure

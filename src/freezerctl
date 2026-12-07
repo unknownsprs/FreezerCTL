@@ -140,6 +140,7 @@ def _send_notification(title: str, body: str, icon: str) -> None:
                 "notify-send",
                 "--app-name=FreezerCTL",
                 f"--icon={icon}",
+                "--",
                 title,
                 body,
             ],

@@ -56,6 +56,55 @@ def _resolve_kwin_dbus_tool(which: Callable[[str], str | None] = shutil.which) -
     return None
 
 
+def _detect_pkg_manager(which: Callable[[str], str | None] = shutil.which) -> str | None:
+    for pm in ("apt-get", "dnf", "zypper", "pacman"):
+        if which(pm):
+            return pm
+    return None
+
+
+def _install_hint(dep_key: str, which: Callable[[str], str | None] = shutil.which) -> str:
+    pm = _detect_pkg_manager(which)
+    hints: dict[str, dict[str | None, str]] = {
+        "pygobject": {
+            "apt-get": "Install PyGObject (e.g. 'sudo apt install python3-gi gir1.2-glib-2.0').",
+            "dnf": "Install PyGObject (e.g. 'sudo dnf install python3-gobject').",
+            "zypper": "Install PyGObject (e.g. 'sudo zypper install python3-gobject').",
+            "pacman": "Install PyGObject (e.g. 'sudo pacman -S python-gobject').",
+            None: "Install PyGObject (python3-gi / python3-gobject / python-gobject) via your distro's package manager.",
+        },
+        "kde_tools": {
+            "apt-get": "Install KDE Plasma 6 CLI tools and systemd (e.g. 'sudo apt install kpackagetool6 libkf6config-bin qdbus-qt6').",
+            "dnf": "Install KDE Plasma 6 CLI tools and systemd (e.g. 'sudo dnf install kf6-kpackage kf6-kconfig qt6-qttools').",
+            "zypper": "Install KDE Plasma 6 CLI tools and systemd (e.g. 'sudo zypper install kf6-kpackage kf6-kconfig qt6-tools-qdbus').",
+            "pacman": "Install KDE Plasma 6 CLI tools and systemd (e.g. 'sudo pacman -S kpackage kconfig qt6-tools').",
+            None: "Install KDE Plasma 6 CLI tools (kpackagetool6, kwriteconfig6, qdbus6/gdbus) and systemd via your distro's package manager.",
+        },
+        "audio": {
+            "apt-get": "Install PipeWire or PulseAudio utilities (e.g. 'sudo apt install pipewire-bin' or 'pulseaudio-utils') so active audio isn't frozen.",
+            "dnf": "Install PipeWire or PulseAudio utilities (e.g. 'sudo dnf install pipewire-utils' or 'pulseaudio-utils') so active audio isn't frozen.",
+            "zypper": "Install PipeWire or PulseAudio utilities (e.g. 'sudo zypper install pipewire-tools' or 'pulseaudio-utils') so active audio isn't frozen.",
+            "pacman": "Install PipeWire or PulseAudio utilities (e.g. 'sudo pacman -S pipewire' or 'libpulse') so active audio isn't frozen.",
+            None: "Install PipeWire (pw-dump) or PulseAudio utilities (pactl) via your distro's package manager so active audio isn't frozen.",
+        },
+        "icons": {
+            "apt-get": "Install Pillow and librsvg (e.g. 'sudo apt install python3-pil librsvg2-bin') for crisp SVG/PNG icons in Kitty, Ghostty, Konsole, and Foot.",
+            "dnf": "Install Pillow and librsvg (e.g. 'sudo dnf install python3-pillow librsvg2-tools') for crisp SVG/PNG icons in Kitty, Ghostty, Konsole, and Foot.",
+            "zypper": "Install Pillow and librsvg (e.g. 'sudo zypper install python3-Pillow rsvg-convert') for crisp SVG/PNG icons in Kitty, Ghostty, Konsole, and Foot.",
+            "pacman": "Install Pillow and librsvg (e.g. 'sudo pacman -S python-pillow librsvg') for crisp SVG/PNG icons in Kitty, Ghostty, Konsole, and Foot.",
+            None: "Install Pillow and librsvg (rsvg-convert) via your distro's package manager for crisp SVG/PNG icons in Kitty, Ghostty, Konsole, and Foot.",
+        },
+        "gui_optional": {
+            "apt-get": "Install kdialog and notify-send (e.g. 'sudo apt install kdialog libnotify-bin') for the KDE dialog picker and desktop notifications.",
+            "dnf": "Install kdialog and notify-send (e.g. 'sudo dnf install kdialog libnotify') for the KDE dialog picker and desktop notifications.",
+            "zypper": "Install kdialog and notify-send (e.g. 'sudo zypper install kdialog libnotify-tools') for the KDE dialog picker and desktop notifications.",
+            "pacman": "Install kdialog and notify-send (e.g. 'sudo pacman -S kdialog libnotify') for the KDE dialog picker and desktop notifications.",
+            None: "Install kdialog and notify-send (libnotify) via your distro's package manager for the KDE dialog picker and desktop notifications.",
+        },
+    }
+    return hints[dep_key].get(pm, hints[dep_key][None])
+
+
 @dataclasses.dataclass(frozen=True)
 class DoctorCheck:
     category: str
@@ -573,7 +622,7 @@ def run_doctor(
                 "Cgroup v2 hierarchy",
                 "fail",
                 f"{cgroup_controllers_path} not found (cgroup v2 required)",
-                "Boot with systemd unified cgroup v2 enabled (default on CachyOS/Arch).",
+                "Boot with systemd unified cgroup v2 enabled (standard on modern Linux distributions).",
             )
         )
 
@@ -590,7 +639,7 @@ def run_doctor(
                     "systemd user freezer",
                     "fail",
                     f"Cannot connect to systemd user D-Bus: {exc}",
-                    "Verify systemd --user is running and python-gobject is installed.",
+                    "Verify systemd --user is running and PyGObject is installed.",
                 )
             )
     if be_instance is not None:
@@ -744,7 +793,7 @@ def run_doctor(
                 "PyGObject (Gio/GLib)",
                 "fail",
                 f"Import failed: {gi_detail}",
-                "Install python-gobject (e.g. 'sudo pacman -S python-gobject').",
+                _install_hint("pygobject", which),
             )
         )
 
@@ -769,7 +818,7 @@ def run_doctor(
                 "Core KDE/systemd tools",
                 "fail",
                 f"Missing required command(s): {', '.join(missing_req)}",
-                "Install KDE Plasma 6 CLI tools (kpackage, kconfig, qt6-tools or glib2/gdbus) and systemd.",
+                _install_hint("kde_tools", which),
             )
         )
 
@@ -787,7 +836,7 @@ def run_doctor(
                 "Audio guard backend",
                 "warn",
                 "Neither pw-dump nor pactl found",
-                "Install pipewire (pw-dump) or libpulse (pactl) so active audio isn't frozen.",
+                _install_hint("audio", which),
             )
         )
 
@@ -815,7 +864,7 @@ def run_doctor(
                 "Icon & terminal graphics",
                 "warn",
                 ", ".join(gfx_parts),
-                "Install python-pillow and librsvg for crisp SVG/PNG icons in Kitty, Ghostty, Konsole, and Foot.",
+                _install_hint("icons", which),
             )
         )
 
@@ -831,7 +880,7 @@ def run_doctor(
                 "GUI picker & notifications",
                 "warn",
                 f"Optional tool(s) missing: {', '.join(miss_opt)} (TUI still works)",
-                "Install kdialog / libnotify for KDE dialog picker and desktop pause notifications.",
+                _install_hint("gui_optional", which),
             )
         )
 

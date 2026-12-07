@@ -2512,5 +2512,53 @@ class TestWholeBranchReviewFixes(unittest.TestCase):
             self.assertTrue(any("reconfigure" in arg for arg in dbus_cmds[1]), dbus_cmds)
             self.assertTrue(any("start" in arg for arg in dbus_cmds[2]), dbus_cmds)
 
+    def test_doctor_dependency_hints_are_distro_agnostic(self) -> None:
+        from freezer_doctor import run_doctor
+        from freezer_icons import TerminalCapabilities
+
+        cases = [
+            ("apt-get", "sudo apt install", "python3-gi", ("pacman", "dnf", "zypper", "CachyOS")),
+            ("dnf", "sudo dnf install", "python3-gobject", ("pacman", "apt ", "zypper", "CachyOS")),
+            ("zypper", "sudo zypper install", "python3-gobject", ("pacman", "apt ", "dnf", "CachyOS")),
+            ("pacman", "sudo pacman -S", "python-gobject", ("apt ", "dnf", "zypper", "CachyOS")),
+            (None, "package manager", "PyGObject", ("pacman", "apt ", "dnf", "zypper", "CachyOS")),
+        ]
+        for pm_bin, expected_cmd, expected_pkg, forbidden in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                cg_missing = Path(tmp) / "missing_cgroup.controllers"
+                svc = Path(tmp) / "freezerctl.service"
+                svc.write_text("[Unit]\n", encoding="utf-8")
+                kwinrc = Path(tmp) / "kwinrc"
+                kwinrc.write_text("[Plugins]\nfreezerctlEnabled=true\n", encoding="utf-8")
+                cfg = Path(tmp) / "config.toml"
+                cfg.write_text('trigger_mode = "unfocused"\nallowlist = ["firefox"]\n', encoding="utf-8")
+
+                def fake_which(name: str, pm: str | None = pm_bin) -> str | None:
+                    if pm and name == pm:
+                        return f"/usr/bin/{name}"
+                    return None
+
+                report = run_doctor(
+                    cfg_path=cfg,
+                    state_file=Path(tmp) / "state",
+                    probe_tty=False,
+                    detected_caps=TerminalCapabilities(protocol="none", truecolor=True, unicode=True),
+                    env={"XDG_SESSION_TYPE": "wayland", "KDE_SESSION_VERSION": "6", "XDG_CURRENT_DESKTOP": "KDE"},
+                    cgroup_controllers_path=cg_missing,
+                    service_unit_path=svc,
+                    kwinrc_path=kwinrc,
+                    which=fake_which,
+                    run_cmd=lambda cmd: (1, "", "missing"),
+                    probe_gi=lambda: (False, "No module named 'gi'"),
+                    probe_pillow=lambda: (False, ""),
+                    fetch_daemon_status=lambda: None,
+                    systemd_backend=FakeSystemdBackend(),
+                )
+                hints = "\n".join(c.fix_hint for c in report.checks if c.fix_hint)
+                self.assertIn(expected_cmd, hints, f"pm={pm_bin}: {hints}")
+                self.assertIn(expected_pkg, hints, f"pm={pm_bin}: {hints}")
+                for bad in forbidden:
+                    self.assertNotIn(bad, hints, f"pm={pm_bin} leaked {bad!r} in hints: {hints}")
+
 if __name__ == "__main__":
     unittest.main()

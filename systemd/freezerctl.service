@@ -6,7 +6,7 @@ After=graphical-session.target plasma-kwin_wayland.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 %h/.local/lib/freezerctl/freezerctld.py
+ExecStart=/usr/bin/env python3 %h/.local/lib/freezerctl/freezerctld.py
 ExecStopPost=%h/.local/bin/freezerctl thaw-all
 Restart=on-failure
 RestartSec=3

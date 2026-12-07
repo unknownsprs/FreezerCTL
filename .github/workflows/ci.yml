@@ -15,10 +15,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install PyGObject runtime
+      - name: Install PyGObject and Pillow runtimes
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-gi gir1.2-glib-2.0
+          sudo apt-get install -y --no-install-recommends python3-gi gir1.2-glib-2.0 python3-pil
 
       - name: Set up Node.js
         uses: actions/setup-node@v4

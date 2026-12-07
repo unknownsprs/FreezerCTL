@@ -833,7 +833,10 @@ class TestEdgeCaseProtections(unittest.TestCase):
 
     def test_terminal_icon_rendering_konsole_dual_axis_foot_sixel_and_alacritty_none(self) -> None:
         import io
-        from PIL import Image
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow (PIL) is not installed")
         from freezer_icons import (
             TerminalCapabilities,
             TerminalImageRenderer,
@@ -903,7 +906,10 @@ class TestEdgeCaseProtections(unittest.TestCase):
 
     def test_sixel_sync_output_short_write_and_band_alignment(self) -> None:
         import io
-        from PIL import Image
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow (PIL) is not installed")
         import freezer_icons as fi
 
         img = Image.new("RGBA", (64, 64), (255, 80, 40, 255))
@@ -2045,7 +2051,10 @@ class TestStabilityResourceAndCorrectnessFixes(unittest.TestCase):
 
     def test_icon_renderer_and_resolver_lru_cache_bounds(self) -> None:
         import io
-        from PIL import Image
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow (PIL) is not installed")
         import freezer_icons as fi
 
         img = Image.new("RGBA", (32, 32), (80, 180, 255, 255))

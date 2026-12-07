@@ -200,6 +200,8 @@ class FreezerCTLDaemon:
         )
         self._reg_id: int | None = None
         self._owner_id: int | None = None
+        self._owns_bus_name: bool = False
+        self._started_once: bool = False
         self._upower_sub_id: int | None = None
         self._tray_sub_ids: list[int] = []
         self._systemd_launch_sub_ids: list[int] = []
@@ -948,6 +950,33 @@ class FreezerCTLDaemon:
         LOGGER.info("Registered D-Bus object %s on %s", DBUS_PATH, DBUS_NAME)
 
     def _on_name_acquired(self, _connection: Gio.DBusConnection, name: str) -> None:
+        self._owns_bus_name = True
+        if not getattr(self, "_started_once", False):
+            self._started_once = True
+            # Thaw any units left over from a previous unexpected crash ONLY after
+            # exclusively acquiring our session D-Bus name so a duplicate daemon
+            # never disrupts an already-running instance.
+            try:
+                live_frozen = find_frozen_systemd_app_units(self.backend)
+                if live_frozen:
+                    self.controller.frozen_units.update(live_frozen)
+            except Exception:
+                LOGGER.debug("Startup live systemd sweep failed", exc_info=True)
+
+            if self.controller.frozen_units:
+                LOGGER.warning(
+                    "Found %d frozen unit(s) on startup; thawing as failsafe",
+                    len(self.controller.frozen_units),
+                )
+                self.controller.thaw_all("startup_recovery")
+
+            self._subscribe_power_events()
+            self._subscribe_tray_events()
+            self._subscribe_systemd_launch_events()
+            self._start_dbus_wake_monitor()
+            self._monitor_timer_id = int(GLib.timeout_add_seconds(2, self._on_monitor_tick))
+            self._ipc_poll_timer_id = int(GLib.timeout_add(300, self._on_ipc_poll_tick))
+
         eff = self.controller.effective_config
         LOGGER.info(
             "Acquired session D-Bus name %s (profile=%s, power=%s, mode=%s, debounce=%ds, dry_run=%s, monitor=%s, extra_allowlist=%s)",
@@ -1039,10 +1068,11 @@ class FreezerCTLDaemon:
             except Exception:
                 pass
             self._upower_sub_id = None
-        try:
-            self.controller.thaw_all(reason)
-        except Exception:
-            LOGGER.exception("Error during failsafe thaw_all(%s)", reason)
+        if getattr(self, "_owns_bus_name", False):
+            try:
+                self.controller.thaw_all(reason)
+            except Exception:
+                LOGGER.exception("Error during failsafe thaw_all(%s)", reason)
         if self._reg_id is not None:
             try:
                 self.bus.unregister_object(self._reg_id)
@@ -1057,30 +1087,9 @@ class FreezerCTLDaemon:
             self._owner_id = None
 
     def run(self) -> int:
-        # Thaw any units left over from a previous unexpected crash on startup
-        # (both from StateStore and from a live systemd sweep).
-        try:
-            live_frozen = find_frozen_systemd_app_units(self.backend)
-            if live_frozen:
-                self.controller.frozen_units.update(live_frozen)
-        except Exception:
-            LOGGER.debug("Startup live systemd sweep failed", exc_info=True)
-
-        if self.controller.frozen_units:
-            LOGGER.warning(
-                "Found %d frozen unit(s) on startup; thawing as failsafe",
-                len(self.controller.frozen_units),
-            )
-            self.controller.thaw_all("startup_recovery")
-
-        self._subscribe_power_events()
-        self._subscribe_tray_events()
-        self._subscribe_systemd_launch_events()
-        self._start_dbus_wake_monitor()
-        self._monitor_timer_id = int(GLib.timeout_add_seconds(2, self._on_monitor_tick))
-        self._ipc_poll_timer_id = int(GLib.timeout_add(300, self._on_ipc_poll_tick))
-
         # Register the D-Bus object before owning the bus name so callers never race.
+        # Startup failsafe recovery and event subscriptions run inside _on_name_acquired
+        # once this process exclusively owns org.local.FreezerCTL.
         self._register_dbus_object()
         self._owner_id = Gio.bus_own_name_on_connection(
             self.bus,

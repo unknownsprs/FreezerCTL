@@ -1929,5 +1929,241 @@ class TestPhase3InhibitorGuard(unittest.TestCase):
         self.assertTrue(pd_ok)
         self.assertEqual(cnt, 2)  # 1 blocking logind + 1 PowerDevil (delay lock excluded!)
 
+
+class TestPhase3LifecyclePowerAndDoctor(unittest.TestCase):
+    def test_daemon_runs_startup_recovery_after_bus_name_acquired_not_before(self) -> None:
+        from unittest import mock
+        import freezerctld
+        from freezer_core import PowerState
+
+        events: list[str] = []
+
+        daemon = object.__new__(freezerctld.FreezerCTLDaemon)
+        daemon.bus = mock.Mock()
+        daemon.system_bus = None
+        daemon.backend = FakeSystemdBackend()
+        daemon.controller = mock.Mock()
+        daemon.controller.frozen_units = {"app-discord-101.scope"}
+        daemon.controller.effective_config = Config()
+        daemon.controller.active_profile_name = "default"
+        daemon.controller.power_state = PowerState(False, False, "desktop")
+        daemon.controller.extra_allowlist = ()
+        daemon.controller.thaw_all.side_effect = lambda reason: events.append(f"thaw_all:{reason}") or []
+        daemon.loop = mock.Mock()
+        daemon._reg_id = None
+        daemon._owner_id = None
+        daemon._upower_sub_id = None
+        daemon._tray_sub_ids = []
+        daemon._systemd_launch_sub_ids = []
+        daemon._systemd_subscribed = False
+        daemon._monitor_timer_id = None
+        daemon._ipc_poll_timer_id = None
+        daemon._wake_bus = None
+        daemon._wake_filter_id = None
+        daemon._wake_monitor_active = False
+        daemon._wake_monitor_error = ""
+        daemon._wake_monitor_reconnects = 0
+        daemon._wake_reconnect_timer_id = None
+        daemon._wake_backoff_seconds = 2
+        daemon._shutting_down = False
+        daemon._owns_bus_name = False
+        daemon._started_once = False
+        daemon._wake_executor = mock.Mock()
+
+        def fake_own_name(_bus: Any, _name: str, _flags: Any, on_acq: Any, on_lost: Any) -> int:
+            events.append("bus_own_name")
+            # Simulate duplicate daemon losing the name BEFORE acquiring it:
+            on_lost(None, "org.local.FreezerCTL")
+            return 1
+
+        with (
+            mock.patch.object(daemon, "_register_dbus_object", side_effect=lambda: events.append("register_dbus")),
+            mock.patch.object(daemon, "_subscribe_power_events", side_effect=lambda: events.append("sub_power")),
+            mock.patch.object(daemon, "_subscribe_tray_events", side_effect=lambda: events.append("sub_tray")),
+            mock.patch.object(daemon, "_subscribe_systemd_launch_events", side_effect=lambda: events.append("sub_systemd")),
+            mock.patch.object(daemon, "_start_dbus_wake_monitor", side_effect=lambda: events.append("start_wake")),
+            mock.patch.object(freezerctld, "find_frozen_systemd_app_units", return_value=[]),
+            mock.patch.object(freezerctld, "_UNIX_SIGNAL_ADD"),
+            mock.patch.object(freezerctld.GLib, "timeout_add_seconds", return_value=11),
+            mock.patch.object(freezerctld.GLib, "timeout_add", return_value=12),
+            mock.patch.object(freezerctld.Gio, "bus_own_name_on_connection", side_effect=fake_own_name),
+            mock.patch.object(freezerctld.Gio, "bus_unown_name"),
+        ):
+            daemon.run()
+
+        # A duplicate daemon that loses the bus name MUST NOT call thaw_all at startup OR exit!
+        self.assertNotIn("thaw_all:startup_recovery", events)
+        self.assertNotIn("thaw_all:daemon_exit", events)
+
+        # Now simulate winning the bus name: startup_recovery runs inside _on_name_acquired!
+        events.clear()
+        daemon._owns_bus_name = False
+        daemon._started_once = False
+        daemon.controller.frozen_units = {"app-discord-101.scope"}
+        with (
+            mock.patch.object(daemon, "_subscribe_power_events", side_effect=lambda: events.append("sub_power")),
+            mock.patch.object(daemon, "_subscribe_tray_events", side_effect=lambda: events.append("sub_tray")),
+            mock.patch.object(daemon, "_subscribe_systemd_launch_events", side_effect=lambda: events.append("sub_systemd")),
+            mock.patch.object(daemon, "_start_dbus_wake_monitor", side_effect=lambda: events.append("start_wake")),
+            mock.patch.object(freezerctld, "find_frozen_systemd_app_units", return_value=[]),
+            mock.patch.object(freezerctld.GLib, "timeout_add_seconds", return_value=11),
+            mock.patch.object(freezerctld.GLib, "timeout_add", return_value=12),
+        ):
+            daemon._on_name_acquired(daemon.bus, "org.local.FreezerCTL")
+        self.assertTrue(daemon._owns_bus_name)
+        self.assertIn("thaw_all:startup_recovery", events)
+
+    def test_find_frozen_systemd_app_units_runs_systemctl_fallback_on_dbus_error(self) -> None:
+        from unittest import mock
+        from freezer_core import GioSystemdBackend
+        from freezer_doctor import find_frozen_systemd_app_units
+
+        be = object.__new__(GioSystemdBackend)
+        be._call_manager = mock.Mock(side_effect=RuntimeError("dbus down"))  # type: ignore[method-assign]
+
+        cmds: list[list[str]] = []
+
+        def fake_run_cmd(cmd: list[str]) -> tuple[int, str, str]:
+            cmds.append(cmd)
+            if "list-units" in cmd:
+                return 0, "app-discord-101.scope loaded active running Discord\n", ""
+            if "show" in cmd:
+                return 0, "Id=app-discord-101.scope\nFreezerState=frozen\n", ""
+            return 1, "", ""
+
+        res = find_frozen_systemd_app_units(be, run_cmd=fake_run_cmd)
+        self.assertEqual(res, ["app-discord-101.scope"])
+        self.assertGreaterEqual(len(cmds), 2)
+
+    def test_on_power_state_changed_clears_dry_run_and_thaws_newly_protected_tray_audio_inhibited(
+        self,
+    ) -> None:
+        from freezer_core import InhibitorSnapshot, PowerState, ProfileConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            be = FakeSystemdBackend()
+            u_tray = "app-discord-101.scope"
+            u_audio = "app-spotify-102.scope"
+            u_inh = "app-obs-103.scope"
+            for pid, u in [(101, u_tray), (102, u_audio), (103, u_inh)]:
+                be.register_app(pid, u)
+
+            class _FakeTray:
+                def get_tray_snapshot(self) -> tuple[set[int], bool]:
+                    return {101}, True
+
+                def get_tray_pids(self) -> set[int]:
+                    return {101}
+
+                def is_available(self) -> bool:
+                    return True
+
+                def invalidate(self) -> None:
+                    pass
+
+            class _FakeInh:
+                def get_inhibitors(self) -> InhibitorSnapshot:
+                    return InhibitorSnapshot(blocking_pids={103: "recording"}, inhibited_apps={})
+
+            cfg = Config(
+                allowlist=("discord", "spotify", "obs"),
+                trigger_mode="unfocused",
+                debounce_seconds=10,
+                skip_if_playing_audio=False,
+                skip_if_busy=False,
+                skip_if_inhibited=False,
+                skip_tray_only_apps=False,
+                dry_run=False,
+                auto_power_profiles=True,
+                ac_profile="plugged_in",
+                battery_profile="battery",
+                profiles=(
+                    ProfileConfig(
+                        name="plugged_in",
+                        dry_run=False,
+                        skip_tray_only_apps=True,
+                        skip_if_playing_audio=True,
+                        skip_if_inhibited=True,
+                    ),
+                    ProfileConfig(
+                        name="battery",
+                        dry_run=True,
+                        skip_tray_only_apps=False,
+                        skip_if_playing_audio=False,
+                        skip_if_inhibited=False,
+                    ),
+                ),
+            )
+            audio = FakeAudioInspector()
+            audio.active_pids = {102}
+            ctrl = FreezerController(
+                config=cfg,
+                backend=be,
+                audio_inspector=audio,
+                state_store=StateStore(Path(tmp) / "state"),
+                scheduler=FakeScheduler(),
+                tray_inspector=_FakeTray(),
+                inhibitor_inspector=_FakeInh(),
+            )
+            # Start on battery (dry_run=True) with a dry-run frozen unit
+            ctrl.power_state = PowerState(has_battery=True, on_battery=True, source="battery")
+            ctrl.dry_run_frozen_units.add(u_tray)
+            # Also have frozen units across tray, audio, inhibited
+            for u in (u_tray, u_audio, u_inh):
+                ctrl.frozen_units.add(u)
+                be.freezer_state[u] = "frozen"
+
+            # Switch to AC (dry_run=False, enables skip_tray_only_apps, skip_if_playing_audio, skip_if_inhibited)
+            ctrl.on_power_state_changed(PowerState(has_battery=True, on_battery=False, source="ac"))
+            self.assertEqual(ctrl.dry_run_frozen_units, set())
+            for u in (u_tray, u_audio, u_inh):
+                self.assertNotIn(u, ctrl.frozen_units)
+                self.assertIn(u, be.thaw_calls)
+
+    def test_sysfs_power_state_ignores_wireless_device_batteries(self) -> None:
+        from freezer_core import LinuxPowerInspector
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ps_dir = Path(tmp) / "power_supply"
+            mouse = ps_dir / "hidpp_battery_0"
+            mouse.mkdir(parents=True)
+            (mouse / "type").write_text("Battery\n", encoding="utf-8")
+            (mouse / "scope").write_text("Device\n", encoding="utf-8")
+            (mouse / "status").write_text("Discharging\n", encoding="utf-8")
+
+            insp = LinuxPowerInspector(system_bus=None, power_supply_dir=ps_dir)
+            insp._system_bus = None
+            state = insp._sysfs_power_state()
+            self.assertFalse(state.has_battery)
+            self.assertFalse(state.on_battery)
+            self.assertEqual(state.source, "desktop")
+
+    def test_offline_thaw_all_prunes_exited_units_from_state_store(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        from unittest import mock
+
+        cli_path = REPO_ROOT / "src" / "freezerctl"
+        loader = importlib.machinery.SourceFileLoader("freezerctl_cli_mod", str(cli_path))
+        spec = importlib.util.spec_from_loader("freezerctl_cli_mod", loader)
+        assert spec is not None
+        cli_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(cli_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state"
+            store = StateStore(state_path)
+            store.save({"app-exited-999.scope"})
+
+            with (
+                mock.patch.object(cli_mod, "_call_daemon", return_value=None),
+                mock.patch.object(cli_mod, "_emergency_thaw_unit", return_value=False),
+                mock.patch.object(cli_mod, "_systemd_freezer_state", return_value="not-found"),
+            ):
+                ok, _msg, _thawed = cli_mod._thaw_all_action(state_path, sweep_systemd=False)
+
+            self.assertTrue(ok)
+            self.assertEqual(store.load(), set())
+
 if __name__ == "__main__":
     unittest.main()

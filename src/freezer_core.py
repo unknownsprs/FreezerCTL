@@ -1965,6 +1965,12 @@ class LinuxPowerInspector:
                     except OSError:
                         continue
                     if ptype == "battery":
+                        try:
+                            scope = (entry / "scope").read_text(encoding="utf-8").strip().lower()
+                            if scope == "device":
+                                continue
+                        except OSError:
+                            pass
                         has_battery = True
                         try:
                             status = (entry / "status").read_text(encoding="utf-8").strip().lower()
@@ -3059,6 +3065,8 @@ class FreezerController:
         for key in list(self._pending_timers):
             self._cancel_timer(key)
         self._postpone_streaks.clear()
+        if old_cfg.dry_run and not new_cfg.dry_run and self.dry_run_frozen_units:
+            self.dry_run_frozen_units.clear()
         if new_cfg.dry_run and self.frozen_units:
             for unit_name in sorted(self.frozen_units):
                 self._thaw_unit(unit_name, reason="profile_dry_run")
@@ -3074,13 +3082,27 @@ class FreezerController:
                 for unit_name in list(self.frozen_units):
                     if unit_name not in protected and self.fuse_inspector.unit_hosts_fuse_mount(unit_name):
                         protected.add(unit_name)
-            if new_cfg.ipc_guard_mode == "keep_awake":
+            if new_cfg.skip_tray_only_apps or new_cfg.ipc_guard_mode == "keep_awake":
                 t_set, t_avail = self._tray_units()
                 if t_avail:
-                    protected |= t_set
+                    if new_cfg.ipc_guard_mode == "keep_awake":
+                        protected |= t_set
+                    elif new_cfg.skip_tray_only_apps:
+                        open_set = self._open_window_units()
+                        protected |= (t_set - open_set)
+            if new_cfg.ipc_guard_mode == "keep_awake":
                 for unit_name in list(self.frozen_units):
                     if unit_name not in protected and self.ipc_inspector.unit_has_listening_service(unit_name):
                         protected.add(unit_name)
+            if new_cfg.skip_if_playing_audio:
+                protected |= self._active_audio_units()
+            if new_cfg.skip_if_inhibited:
+                inh_units, inh_apps = self._collect_inhibitor_context()
+                for unit_name in list(self.frozen_units):
+                    if unit_name not in protected:
+                        cls = self._resolve_unit_class(unit_name)
+                        if self._find_inhibitor_reason(unit_name, cls, inh_units, inh_apps):
+                            protected.add(unit_name)
             for unit_name in sorted(self.frozen_units & protected):
                 self._thaw_unit(unit_name, reason="profile_guard_change")
         if not self.paused and self._has_focus_event:

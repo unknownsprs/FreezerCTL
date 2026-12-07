@@ -146,7 +146,13 @@ def find_frozen_systemd_app_units(
     frozen: list[str] = []
     try:
         be = backend if backend is not None else GioSystemdBackend()
-        units = list(be.list_app_units() if hasattr(be, "list_app_units") else be.list_running_scopes())
+        if hasattr(be, "list_app_units"):
+            try:
+                units = list(be.list_app_units(raise_on_error=True))
+            except TypeError:
+                units = list(be.list_app_units())
+        else:
+            units = list(be.list_running_scopes())
         for unit in units:
             if not is_freezable_app_unit_type(unit):
                 continue

@@ -1309,5 +1309,129 @@ class TestPhase2KWinScriptFixes(unittest.TestCase):
             [{"pid": 2, "class": "discord"}], ["discord"]
         )
 
+
+class TestPhase3IpcAndLaunchGuard(unittest.TestCase):
+    def test_read_proc_net_unix_fallback_when_netlink_fails(self) -> None:
+        from unittest import mock
+        import freezer_core
+
+        sample = (
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "0000000000000000: 00000002 00000000 00010000 0001 01 12345 /run/user/1000/app.sock\n"
+            "0000000000000001: 00000002 00000000 00000000 0002 01 12346 /run/user/1000/dgram.sock\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_proc = Path(tmp) / "unix"
+            fake_proc.write_text(sample, encoding="utf-8")
+            parsed = freezer_core.read_proc_net_unix(fake_proc)
+            self.assertIn(12345, parsed)
+            self.assertEqual(parsed[12345][0], 10)  # STREAM with SO_ACCEPTCON -> LISTEN (10)
+            self.assertEqual(parsed[12345][2], "/run/user/1000/app.sock")
+            self.assertIn(12346, parsed)
+            self.assertEqual(parsed[12346][0], 7)   # DGRAM bound -> state 7
+
+            with (
+                mock.patch("freezer_core.socket.socket", side_effect=PermissionError("no netlink")),
+                mock.patch("freezer_core.read_proc_net_unix", return_value=parsed) as m_fb,
+            ):
+                res = freezer_core.query_unix_sockets_netlink()
+                self.assertEqual(res, parsed)
+                m_fb.assert_called_once()
+
+    def test_unix_sock_dgram_state_7_detected_as_listening_and_pending(self) -> None:
+        from unittest import mock
+        from freezer_core import LinuxIpcSocketInspector
+
+        insp = LinuxIpcSocketInspector(FakeSystemdBackend())
+        unix_map = {555: (7, 0, "/run/user/1000/myapp.dgram")}
+        with (
+            mock.patch.object(insp, "_collect_unit_socket_inodes", return_value={555}),
+            mock.patch("freezer_core.read_proc_net_sockets", return_value=({}, {})),
+            mock.patch("freezer_core.query_unix_sockets_netlink", return_value=unix_map),
+        ):
+            reason = insp.unit_has_listening_service("app-myapp-1.scope")
+            self.assertIsNotNone(reason)
+            self.assertIn("myapp.dgram", reason or "")
+
+        wakes = LinuxIpcSocketInspector._match_pending_ipc(
+            {"app-myapp-1.scope": {555}},
+            {555: (7, 1, "/run/user/1000/myapp.dgram")},
+            {},
+            {},
+        )
+        self.assertIn("app-myapp-1.scope", wakes)
+
+    def test_collect_unit_socket_inodes_does_not_cache_empty_result_and_no_512_cap(self) -> None:
+        from unittest import mock
+        from freezer_core import LinuxIpcSocketInspector
+
+        insp = LinuxIpcSocketInspector(FakeSystemdBackend())
+        self.assertIsNone(insp.max_fds_per_pid)
+        with mock.patch.object(insp, "_collect_unit_pids", return_value=set()):
+            inodes = insp._collect_unit_socket_inodes("app-discord-101.scope")
+            self.assertEqual(inodes, set())
+            self.assertNotIn("app-discord-101.scope", insp._inode_cache)
+
+    def test_daemon_reload_unit_new_does_not_mass_thaw_and_stop_job_ignored(self) -> None:
+        from unittest import mock
+        import freezerctld
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, be, _sched, _store = _make_controller(tmp, allowlist=("discord",), dry_run=False)
+            u_scope = "app-discord-101.scope"
+            be.register_app(101, u_scope)
+            ctrl.frozen_units.add(u_scope)
+            be.freezer_state[u_scope] = "frozen"
+
+            daemon = object.__new__(freezerctld.FreezerCTLDaemon)
+            daemon.controller = ctrl
+            daemon._systemd_reloading = False
+            daemon._systemd_reloading_until = 0.0
+
+            # 1. UnitNew replay for an already-frozen unit (e.g. daemon-reload) must NOT thaw it
+            daemon._on_systemd_unit_or_job_new(
+                None, "", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                "UnitNew", _FakeVariant((u_scope, "/org/freedesktop/systemd1/unit/x")),
+            )
+            self.assertIn(u_scope, ctrl.frozen_units)
+
+            # 2. During systemd Reloading=True, UnitNew for even another unit must NOT thaw
+            daemon._on_systemd_reloading(
+                None, "", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                "Reloading", _FakeVariant((True,)),
+            )
+            daemon._on_systemd_unit_or_job_new(
+                None, "", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                "UnitNew", _FakeVariant(("app-discord-999.scope", "/org/freedesktop/systemd1/unit/y")),
+            )
+            self.assertIn(u_scope, ctrl.frozen_units)
+            daemon._on_systemd_reloading(
+                None, "", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                "Reloading", _FakeVariant((False,)),
+            )
+
+            # 3. JobNew for a "stop" job must NOT thaw
+            daemon._systemd_reloading_until = 0.0
+            class _StopJobBus:
+                def call_sync(self, *_args: Any, **_kwargs: Any) -> Any:
+                    return _FakeVariant(("stop",))
+            daemon.bus = _StopJobBus()  # type: ignore[assignment]
+            daemon._on_systemd_unit_or_job_new(
+                None, "", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                "JobNew", _FakeVariant((42, "/org/freedesktop/systemd1/job/42", "app-discord-999.scope")),
+            )
+            self.assertIn(u_scope, ctrl.frozen_units)
+
+            # 4. Manager.Subscribe() failure must be logged at WARNING
+            class _FailSubBus:
+                def call_sync(self, *_args: Any, **_kwargs: Any) -> Any:
+                    raise RuntimeError("Subscribe denied")
+            daemon.bus = _FailSubBus()  # type: ignore[assignment]
+            daemon._systemd_subscribed = False
+            daemon._systemd_launch_sub_ids = []
+            with self.assertLogs("freezerctl", level="WARNING") as cm:
+                daemon._subscribe_systemd_launch_events()
+            self.assertTrue(any("Subscribe" in line for line in cm.output))
+
 if __name__ == "__main__":
     unittest.main()

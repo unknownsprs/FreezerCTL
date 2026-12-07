@@ -1317,6 +1317,7 @@ def query_unix_sockets_netlink() -> dict[int, tuple[int, int, str]]:
 
     results: dict[int, tuple[int, int, str]] = {}
     sock: socket.socket | None = None
+    netlink_failed = False
     try:
         sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG)
         sock.settimeout(0.5)
@@ -1354,6 +1355,7 @@ def query_unix_sockets_netlink() -> dict[int, tuple[int, int, str]]:
                     done = True
                     break
                 if ntype == NLMSG_ERROR:
+                    netlink_failed = True
                     done = True
                     break
                 if ntype == SOCK_DIAG_BY_FAMILY and pos + 32 <= pos + nlen:
@@ -1379,6 +1381,7 @@ def query_unix_sockets_netlink() -> dict[int, tuple[int, int, str]]:
             if done:
                 break
     except OSError as exc:
+        netlink_failed = True
         LOGGER.debug("NETLINK_SOCK_DIAG AF_UNIX query failed: %s", exc)
     finally:
         if sock is not None:
@@ -1386,6 +1389,46 @@ def query_unix_sockets_netlink() -> dict[int, tuple[int, int, str]]:
                 sock.close()
             except OSError:
                 pass
+    if netlink_failed and not results:
+        return read_proc_net_unix()
+    return results
+
+
+def read_proc_net_unix(path: Path = Path("/proc/net/unix")) -> dict[int, tuple[int, int, str]]:
+    """Fallback parser for /proc/net/unix -> {inode: (state, rqueue, path)}.
+
+    Maps listening SOCK_STREAM/SOCK_SEQPACKET (SO_ACCEPTCON flag 0x00010000) to state 10,
+    bound SOCK_DGRAM (type 0x0002 with non-empty path) to state 7, and connected sockets to state 1.
+    Recv-Q is unavailable in /proc/net/unix so rqueue is reported as 0.
+    """
+    results: dict[int, tuple[int, int, str]] = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return results
+    for line in text.splitlines()[1:]:
+        parts = line.split(None, 7)
+        if len(parts) < 7:
+            continue
+        try:
+            flags = int(parts[3], 16)
+            sock_type = int(parts[4], 16)
+            st = int(parts[5], 16)
+            inode = int(parts[6])
+        except ValueError:
+            continue
+        if inode <= 0:
+            continue
+        sock_path = parts[7].strip() if len(parts) >= 8 else ""
+        if sock_type in (0x0001, 0x0005) and (flags & 0x00010000):
+            state = 10
+        elif sock_type == 0x0002 and sock_path:
+            state = 7
+        elif st == 0x03:
+            state = 1
+        else:
+            state = 7
+        results[inode] = (state, 0, sock_path)
     return results
 
 
@@ -1575,7 +1618,7 @@ class LinuxIpcSocketInspector:
     """Inspects unit-owned local Unix and TCP/UDP server sockets for IPC/LAN traffic."""
 
     def __init__(
-        self, backend: SystemdBackend, max_fds_per_pid: int = 512, inode_cache_ttl: float = 5.0
+        self, backend: SystemdBackend, max_fds_per_pid: int | None = None, inode_cache_ttl: float = 5.0
     ) -> None:
         self.backend = backend
         self.max_fds_per_pid = max_fds_per_pid
@@ -1620,7 +1663,7 @@ class LinuxIpcSocketInspector:
                     count = 0
                     for entry in entries:
                         count += 1
-                        if count > self.max_fds_per_pid:
+                        if self.max_fds_per_pid is not None and count > self.max_fds_per_pid:
                             break
                         try:
                             target = os.readlink(entry.path)
@@ -1633,7 +1676,7 @@ class LinuxIpcSocketInspector:
                                 continue
             except OSError:
                 continue
-        if self._inode_cache_ttl > 0.0:
+        if self._inode_cache_ttl > 0.0 and inodes:
             self._inode_cache[unit_name] = (now, inodes)
         return inodes
 
@@ -1655,7 +1698,7 @@ class LinuxIpcSocketInspector:
             u_info = unix_map.get(ino)
             if u_info is not None:
                 state_int, _rq, name = u_info
-                if state_int == 10 and not is_ignored_unix_socket_path(name):
+                if state_int in (10, 7) and not is_ignored_unix_socket_path(name):
                     short = os.path.basename(name.lstrip("\x00@")) or name.lstrip("\x00@")
                     return f"listening IPC ({short})"
 
@@ -1679,7 +1722,7 @@ class LinuxIpcSocketInspector:
                 u_info = unix_map.get(ino)
                 if (
                     u_info is not None
-                    and u_info[0] == 10
+                    and u_info[0] in (10, 7)
                     and u_info[2]
                     and not is_ignored_unix_socket_path(u_info[2])
                 ):
@@ -1704,7 +1747,7 @@ class LinuxIpcSocketInspector:
                     if (
                         rqueue > 0
                         and not is_ignored_unix_socket_path(name)
-                        and (u_state == 10 or (u_state == 1 and name in listening_unix_paths))
+                        and (u_state in (10, 7) or (u_state == 1 and name in listening_unix_paths))
                     ):
                         short = os.path.basename(name.lstrip("\x00@")) or "unix"
                         reason = f"local IPC ({short})"

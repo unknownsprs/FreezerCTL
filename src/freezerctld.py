@@ -204,6 +204,8 @@ class FreezerCTLDaemon:
         self._tray_sub_ids: list[int] = []
         self._systemd_launch_sub_ids: list[int] = []
         self._systemd_subscribed: bool = False
+        self._systemd_reloading: bool = False
+        self._systemd_reloading_until: float = 0.0
         self._monitor_timer_id: int | None = None
         self._ipc_poll_timer_id: int | None = None
         self._wake_bus: Gio.DBusConnection | None = None
@@ -353,6 +355,48 @@ class FreezerCTLDaemon:
         "plasma-",
     )
 
+    def _on_systemd_reloading(
+        self,
+        _connection: Gio.DBusConnection,
+        _sender: str,
+        _object_path: str,
+        _interface_name: str,
+        _signal_name: str,
+        parameters: GLib.Variant,
+        *_extra: Any,
+    ) -> None:
+        try:
+            active = bool(parameters.unpack()[0])
+            self._systemd_reloading = active
+            if not active:
+                # Brief grace window after daemon-reload finishes for trailing UnitNew replays
+                self._systemd_reloading_until = time.monotonic() + 2.0
+        except Exception:
+            LOGGER.debug("Error handling systemd Reloading signal", exc_info=True)
+
+    def _get_systemd_job_type(self, job_path: str) -> str | None:
+        bus = getattr(self, "bus", None)
+        if bus is None or not job_path:
+            return None
+        try:
+            res = bus.call_sync(
+                "org.freedesktop.systemd1",
+                job_path,
+                DBUS_PROPERTIES_IFACE,
+                "Get",
+                GLib.Variant("(ss)", ("org.freedesktop.systemd1.Job", "JobType")),
+                None,
+                Gio.DBusCallFlags.NONE,
+                300,
+                None,
+            )
+            raw = res.unpack()[0]
+            if hasattr(raw, "unpack"):
+                raw = raw.unpack()
+            return str(raw).strip().lower()
+        except Exception:
+            return None
+
     def _on_systemd_unit_or_job_new(
         self,
         _connection: Gio.DBusConnection,
@@ -368,11 +412,25 @@ class FreezerCTLDaemon:
                 return
             if not (self.controller.frozen_units or self.controller.dry_run_frozen_units):
                 return
+            if getattr(self, "_systemd_reloading", False) or (
+                time.monotonic() < getattr(self, "_systemd_reloading_until", 0.0)
+            ):
+                return
             unpacked = parameters.unpack()
             if signal_name == "UnitNew" and len(unpacked) >= 1:
                 unit_name = str(unpacked[0])
+                # Ignore daemon-reload UnitNew replays for already-frozen units
+                if (
+                    unit_name in self.controller.frozen_units
+                    or unit_name in self.controller.dry_run_frozen_units
+                ):
+                    return
             elif signal_name == "JobNew" and len(unpacked) >= 3:
+                job_path = str(unpacked[1])
                 unit_name = str(unpacked[2])
+                job_type = self._get_systemd_job_type(job_path)
+                if job_type is not None and job_type not in ("start", "restart", "reload-or-start"):
+                    return
             else:
                 return
             low = unit_name.strip().lower()
@@ -385,7 +443,7 @@ class FreezerCTLDaemon:
             LOGGER.debug("Error handling systemd %s signal", signal_name, exc_info=True)
 
     def _subscribe_systemd_launch_events(self) -> None:
-        """Subscribe to systemd user UnitNew/JobNew so launching a new app process thaws frozen instances."""
+        """Subscribe to systemd user UnitNew/JobNew/Reloading so launching an app thaws frozen instances."""
         try:
             self.bus.call_sync(
                 "org.freedesktop.systemd1",
@@ -400,8 +458,22 @@ class FreezerCTLDaemon:
             )
             self._systemd_subscribed = True
         except Exception as exc:
-            LOGGER.debug("Could not call systemd Manager.Subscribe(): %s", exc)
+            LOGGER.warning("Could not call systemd Manager.Subscribe(): %s", exc)
             return
+
+        try:
+            reload_sub = self.bus.signal_subscribe(
+                "org.freedesktop.systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "Reloading",
+                "/org/freedesktop/systemd1",
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_systemd_reloading,
+            )
+            self._systemd_launch_sub_ids.append(int(reload_sub))
+        except Exception as exc:
+            LOGGER.warning("Could not subscribe to systemd Reloading: %s", exc)
 
         for sig_name in ("UnitNew", "JobNew"):
             try:
@@ -416,7 +488,7 @@ class FreezerCTLDaemon:
                 )
                 self._systemd_launch_sub_ids.append(int(sub_id))
             except Exception as exc:
-                LOGGER.debug("Could not subscribe to systemd %s: %s", sig_name, exc)
+                LOGGER.warning("Could not subscribe to systemd %s: %s", sig_name, exc)
 
     @classmethod
     def _is_desktop_ui_dbus_call(cls, iface: str, path: str) -> bool:

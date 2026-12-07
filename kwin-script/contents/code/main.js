@@ -33,6 +33,10 @@ let lastFocusState = {
 let lastVisiblePidsKey = "";
 let lastMonitorStateKey = "";
 let lastGeomDispatchMs = 0;
+let lastDaemonInstanceId = "";
+let daemonSyncTimer = null;
+const DAEMON_SYNC_DISCONNECTED_MS = 5000;
+const DAEMON_SYNC_CONNECTED_MS = 15000;
 
 function safeString(value) {
     if (value === null || value === undefined) {
@@ -446,7 +450,8 @@ function sendWindowUnresponsive(win) {
         return;
     }
     const pid = typeof win.pid === "number" && win.pid > 0 ? Math.trunc(win.pid) : 0;
-    if (pid <= 0) {
+    const resourceClass = safeString(win.resourceClass);
+    if (pid <= 0 && resourceClass.length === 0) {
         return;
     }
     callDBus(
@@ -454,7 +459,8 @@ function sendWindowUnresponsive(win) {
         DBUS_PATH,
         DBUS_IFACE,
         "OnWindowUnresponsive",
-        pid
+        pid,
+        resourceClass
     );
 }
 
@@ -463,7 +469,8 @@ function sendWindowWake(win, reason) {
         return;
     }
     const pid = typeof win.pid === "number" && win.pid > 0 ? Math.trunc(win.pid) : 0;
-    if (pid <= 0) {
+    const resourceClass = safeString(win.resourceClass);
+    if (pid <= 0 && resourceClass.length === 0) {
         return;
     }
     callDBus(
@@ -472,7 +479,8 @@ function sendWindowWake(win, reason) {
         DBUS_IFACE,
         "OnWindowWake",
         pid,
-        safeString(reason) || "unminimized"
+        safeString(reason) || "unminimized",
+        resourceClass
     );
 }
 
@@ -633,6 +641,73 @@ if (typeof options !== "undefined" && options.configChanged) {
     options.configChanged.connect(sendExtraAllowlist);
 }
 
+function resetDedupState() {
+    lastFocusState = {
+        pid: -1,
+        resourceClass: "",
+        isFullscreen: false
+    };
+    lastVisiblePidsKey = "";
+    lastMonitorStateKey = "";
+}
+
+function resyncAllToDaemon() {
+    resetDedupState();
+    sendExtraAllowlist();
+    const list = workspace.windowList();
+    for (let i = 0; i < list.length; i++) {
+        registerWindow(list[i]);
+        sendWindowTracked(list[i]);
+    }
+    notifyForActiveWindow(workspace.activeWindow);
+}
+
+function scheduleDaemonSync(intervalMs) {
+    if (typeof QTimer === "undefined") {
+        return;
+    }
+    if (!daemonSyncTimer) {
+        daemonSyncTimer = new QTimer();
+        daemonSyncTimer.singleShot = false;
+        daemonSyncTimer.timeout.connect(function () {
+            checkDaemonSync(true);
+        });
+    }
+    daemonSyncTimer.interval = intervalMs;
+    if (!daemonSyncTimer.active) {
+        daemonSyncTimer.start(intervalMs);
+    }
+}
+
+function checkDaemonSync(resyncOnFirstConnect) {
+    try {
+        callDBus(
+            DBUS_SERVICE,
+            DBUS_PATH,
+            DBUS_IFACE,
+            "Ping",
+            function (instanceId) {
+                const id = safeString(instanceId);
+                if (!id) {
+                    scheduleDaemonSync(DAEMON_SYNC_DISCONNECTED_MS);
+                    return;
+                }
+                if (id !== lastDaemonInstanceId) {
+                    const shouldResync =
+                        lastDaemonInstanceId.length > 0 || Boolean(resyncOnFirstConnect);
+                    lastDaemonInstanceId = id;
+                    if (shouldResync) {
+                        resyncAllToDaemon();
+                    }
+                }
+                scheduleDaemonSync(DAEMON_SYNC_CONNECTED_MS);
+            }
+        );
+    } catch (_err) {
+        scheduleDaemonSync(DAEMON_SYNC_DISCONNECTED_MS);
+    }
+}
+
 // Sync KWin UI extra allowlist and register all already-open windows on load.
 sendExtraAllowlist();
 const existingWindows = workspace.windowList();
@@ -640,3 +715,5 @@ for (let i = 0; i < existingWindows.length; i++) {
     registerWindow(existingWindows[i]);
 }
 notifyForActiveWindow(workspace.activeWindow);
+checkDaemonSync(false);
+scheduleDaemonSync(DAEMON_SYNC_DISCONNECTED_MS);

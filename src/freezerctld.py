@@ -10,6 +10,7 @@ import logging
 import signal
 import sys
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -79,10 +80,15 @@ INTROSPECTION_XML = f"""
     </method>
     <method name="OnWindowUnresponsive">
       <arg type="i" name="pid" direction="in"/>
+      <arg type="s" name="resource_class" direction="in"/>
     </method>
     <method name="OnWindowWake">
       <arg type="i" name="pid" direction="in"/>
       <arg type="s" name="reason" direction="in"/>
+      <arg type="s" name="resource_class" direction="in"/>
+    </method>
+    <method name="Ping">
+      <arg type="s" name="instance_id" direction="out"/>
     </method>
     <method name="OnVisibleWindowsChanged">
       <arg type="s" name="pids_json" direction="in"/>
@@ -201,6 +207,10 @@ class FreezerCTLDaemon:
         self._wake_filter_id: int | None = None
         self._wake_lock = threading.Lock()
         self._pending_wake_keys: set[tuple[str, str, str, str]] = set()
+        self._init_instance_id()
+
+    def _init_instance_id(self) -> None:
+        self._instance_id = uuid.uuid4().hex
 
     def _on_session_bus_closed(self, *_args: Any) -> None:
         LOGGER.warning("Session D-Bus connection closed; shutting down gracefully")
@@ -561,13 +571,21 @@ class FreezerCTLDaemon:
                 self.controller.on_window_closed(int(pid))
                 invocation.return_value(None)
             elif method_name == "OnWindowUnresponsive":
-                (pid,) = parameters.unpack()
-                self.controller.on_window_unresponsive(int(pid))
+                args = parameters.unpack()
+                pid = int(args[0])
+                resource_class = str(args[1]) if len(args) > 1 else ""
+                self.controller.on_window_unresponsive(pid, resource_class=resource_class)
                 invocation.return_value(None)
             elif method_name == "OnWindowWake":
-                pid, reason = parameters.unpack()
-                self.controller.on_window_wake(int(pid), str(reason))
+                args = parameters.unpack()
+                pid = int(args[0])
+                reason = str(args[1]) if len(args) > 1 else "unminimized"
+                resource_class = str(args[2]) if len(args) > 2 else ""
+                self.controller.on_window_wake(pid, reason, resource_class=resource_class)
                 invocation.return_value(None)
+            elif method_name == "Ping":
+                inst_id = getattr(self, "_instance_id", "") or ""
+                invocation.return_value(GLib.Variant("(s)", (inst_id,)))
             elif method_name == "OnVisibleWindowsChanged":
                 (pids_json,) = parameters.unpack()
                 raw_pids = json.loads(str(pids_json))

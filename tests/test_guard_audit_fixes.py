@@ -490,5 +490,138 @@ class TestPhase1BDiscordRestoreCore(unittest.TestCase):
             self.assertTrue(ok2)
             self.assertIn(u_scope, ctrl._activity_baselines)
 
+
+class TestPhase1BKWinAndDaemonRestore(unittest.TestCase):
+    def test_daemon_dbus_window_wake_and_unresponsive_forward_resource_class(self) -> None:
+        import xml.etree.ElementTree as ET
+        import freezerctld
+
+        root = ET.fromstring(freezerctld.INTROSPECTION_XML)
+        methods = {}
+        for m in root.findall("./interface/method"):
+            in_args = [a.attrib["type"] for a in m.findall("arg") if a.attrib.get("direction") == "in"]
+            out_args = [a.attrib["type"] for a in m.findall("arg") if a.attrib.get("direction") == "out"]
+            methods[m.attrib["name"]] = (in_args, out_args)
+
+        self.assertEqual(methods["OnWindowWake"], (["i", "s", "s"], []))
+        self.assertEqual(methods["OnWindowUnresponsive"], (["i", "s"], []))
+        self.assertEqual(methods["Ping"], ([], ["s"]))
+
+        class _FakeInvocation:
+            def __init__(self) -> None:
+                self.returned: Any = "UNSET"
+                self.errors: list[tuple[str, str]] = []
+
+            def return_value(self, val: Any) -> None:
+                self.returned = val
+
+            def return_dbus_error(self, name: str, msg: str) -> None:
+                self.errors.append((name, msg))
+
+        class _SpyController:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+            def on_window_wake(self, pid: int, reason: str, resource_class: str = "") -> bool:
+                self.calls.append(("wake", (pid, reason, resource_class)))
+                return True
+
+            def on_window_unresponsive(self, pid: int, resource_class: str = "") -> bool:
+                self.calls.append(("unresponsive", (pid, resource_class)))
+                return True
+
+        daemon = object.__new__(freezerctld.FreezerCTLDaemon)
+        daemon.controller = _SpyController()  # type: ignore[assignment]
+        daemon._instance_id = "test-instance-123"
+
+        inv1 = _FakeInvocation()
+        daemon._on_method_call(
+            None, "", "", "", "OnWindowWake", _FakeVariant((0, "unminimized", "discord")), inv1
+        )
+        self.assertEqual(inv1.errors, [])
+
+        inv2 = _FakeInvocation()
+        daemon._on_method_call(
+            None, "", "", "", "OnWindowUnresponsive", _FakeVariant((0, "discord")), inv2
+        )
+        self.assertEqual(inv2.errors, [])
+
+        self.assertEqual(
+            daemon.controller.calls,
+            [("wake", (0, "unminimized", "discord")), ("unresponsive", (0, "discord"))],
+        )
+
+    def test_daemon_ping_returns_stable_instance_id_per_daemon(self) -> None:
+        import freezerctld
+
+        class _FakeInvocation:
+            def __init__(self) -> None:
+                self.returned: Any = None
+                self.errors: list[tuple[str, str]] = []
+
+            def return_value(self, val: Any) -> None:
+                self.returned = val
+
+            def return_dbus_error(self, name: str, msg: str) -> None:
+                self.errors.append((name, msg))
+
+        d1 = object.__new__(freezerctld.FreezerCTLDaemon)
+        d2 = object.__new__(freezerctld.FreezerCTLDaemon)
+        d1._init_instance_id()
+        d2._init_instance_id()
+        self.assertTrue(isinstance(d1._instance_id, str) and len(d1._instance_id) >= 8)
+        self.assertNotEqual(d1._instance_id, d2._instance_id)
+
+        inv = _FakeInvocation()
+        d1._on_method_call(None, "", "", "", "Ping", _FakeVariant(()), inv)
+        self.assertEqual(inv.errors, [])
+        self.assertEqual(inv.returned.unpack(), (d1._instance_id,))
+
+    def test_kwin_send_window_wake_and_unresponsive_pass_class_even_when_pid_zero(self) -> None:
+        result = _run_main_js_harness("""
+            const w = makeWindow({ pid: 0, resourceClass: 'discord', internalId: 'w1', minimized: true });
+            windows.push(w);
+            vm.runInContext(code, sandbox);
+            dbusCalls.length = 0;
+
+            w.minimized = false;
+            w.minimizedChanged.emit();
+            w.unresponsive = true;
+            w.unresponsiveChanged.emit();
+
+            const wakes = dbusCalls.filter(c => c.method === 'OnWindowWake');
+            const unres = dbusCalls.filter(c => c.method === 'OnWindowUnresponsive');
+            console.log(JSON.stringify({ wakes, unres }));
+        """)
+        self.assertEqual(len(result["wakes"]), 1)
+        self.assertEqual(result["wakes"][0]["args"], [0, "unminimized", "discord"])
+        self.assertEqual(len(result["unres"]), 1)
+        self.assertEqual(result["unres"][0]["args"], [0, "discord"])
+
+    def test_kwin_resyncs_focus_and_windows_after_daemon_restart(self) -> None:
+        result = _run_main_js_harness("""
+            const w = makeWindow({ pid: 101, resourceClass: 'discord', internalId: 'w1' });
+            windows.push(w);
+            workspace.activeWindow = w;
+            setPingResponse('daemon-id-1');
+            vm.runInContext(code, sandbox);
+
+            // Simulate daemon restart with a new instance_id
+            dbusCalls.length = 0;
+            setPingResponse('daemon-id-2');
+            for (const t of timers) {
+                t.trigger();
+            }
+
+            const methods = dbusCalls.map(c => c.method);
+            console.log(JSON.stringify({ methods }));
+        """)
+        methods = result["methods"]
+        self.assertIn("Ping", methods)
+        self.assertIn("SetExtraAllowlist", methods)
+        self.assertIn("OnWindowTracked", methods)
+        self.assertIn("OnFocusChanged", methods)
+        self.assertIn("OnVisibleWindowsChanged", methods)
+
 if __name__ == "__main__":
     unittest.main()

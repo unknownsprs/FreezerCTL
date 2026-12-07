@@ -75,9 +75,11 @@ INTROSPECTION_XML = f"""
     <method name="OnWindowTracked">
       <arg type="i" name="pid" direction="in"/>
       <arg type="s" name="resource_class" direction="in"/>
+      <arg type="s" name="window_id" direction="in"/>
     </method>
     <method name="OnWindowClosed">
       <arg type="i" name="pid" direction="in"/>
+      <arg type="s" name="window_id" direction="in"/>
     </method>
     <method name="OnWindowUnresponsive">
       <arg type="i" name="pid" direction="in"/>
@@ -734,6 +736,24 @@ class FreezerCTLDaemon:
             LOGGER.warning("Passive D-Bus BecomeMonitor wake monitor unavailable: %s", exc)
             self._schedule_wake_reconnect()
 
+    @staticmethod
+    def _parse_json_window_items(raw_items: list[Any]) -> list[int | dict[str, Any]]:
+        parsed: list[int | dict[str, Any]] = []
+        for item in raw_items:
+            if isinstance(item, dict):
+                raw_pid = item.get("pid", 0)
+                pid = (
+                    int(raw_pid)
+                    if isinstance(raw_pid, (int, float)) and not isinstance(raw_pid, bool)
+                    else 0
+                )
+                cls = str(item.get("class") or item.get("resource_class") or "").strip()
+                if pid > 0 or cls:
+                    parsed.append({"pid": pid, "class": cls})
+            elif isinstance(item, (int, float)) and not isinstance(item, bool):
+                parsed.append(int(item))
+        return parsed
+
     def _on_method_call(
         self,
         _connection: Gio.DBusConnection,
@@ -750,12 +770,23 @@ class FreezerCTLDaemon:
                 self.controller.on_focus_changed(int(pid), str(resource_class), bool(is_fullscreen))
                 invocation.return_value(None)
             elif method_name == "OnWindowTracked":
-                pid, resource_class = parameters.unpack()
-                self.controller.on_window_tracked(int(pid), str(resource_class))
+                args = parameters.unpack()
+                pid = int(args[0])
+                resource_class = str(args[1]) if len(args) > 1 else ""
+                window_id = str(args[2]) if len(args) > 2 else ""
+                if window_id:
+                    self.controller.on_window_tracked(pid, resource_class, window_id=window_id)
+                else:
+                    self.controller.on_window_tracked(pid, resource_class)
                 invocation.return_value(None)
             elif method_name == "OnWindowClosed":
-                (pid,) = parameters.unpack()
-                self.controller.on_window_closed(int(pid))
+                args = parameters.unpack()
+                pid = int(args[0])
+                window_id = str(args[1]) if len(args) > 1 else ""
+                if window_id:
+                    self.controller.on_window_closed(pid, window_id=window_id)
+                else:
+                    self.controller.on_window_closed(pid)
                 invocation.return_value(None)
             elif method_name == "OnWindowUnresponsive":
                 args = parameters.unpack()
@@ -775,21 +806,21 @@ class FreezerCTLDaemon:
                 invocation.return_value(GLib.Variant("(s)", (inst_id,)))
             elif method_name == "OnVisibleWindowsChanged":
                 (pids_json,) = parameters.unpack()
-                raw_pids = json.loads(str(pids_json))
-                if not isinstance(raw_pids, list):
+                raw_items = json.loads(str(pids_json))
+                if not isinstance(raw_items, list):
                     raise ValueError("pids_json must be a JSON array")
                 self.controller.on_visible_windows_changed(
-                    [int(p) for p in raw_pids if isinstance(p, (int, float)) and not isinstance(p, bool)]
+                    self._parse_json_window_items(raw_items)
                 )
                 invocation.return_value(None)
             elif method_name == "OnMonitorStateChanged":
                 other_pids_json, fs_classes_json = parameters.unpack()
-                raw_other_pids = json.loads(str(other_pids_json))
+                raw_other = json.loads(str(other_pids_json))
                 raw_fs_classes = json.loads(str(fs_classes_json))
-                if not isinstance(raw_other_pids, list) or not isinstance(raw_fs_classes, list):
+                if not isinstance(raw_other, list) or not isinstance(raw_fs_classes, list):
                     raise ValueError("OnMonitorStateChanged arguments must be JSON arrays")
                 self.controller.on_monitor_state_changed(
-                    [int(p) for p in raw_other_pids if isinstance(p, (int, float)) and not isinstance(p, bool)],
+                    self._parse_json_window_items(raw_other),
                     [str(c) for c in raw_fs_classes if isinstance(c, str)],
                 )
                 invocation.return_value(None)

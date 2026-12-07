@@ -2338,8 +2338,8 @@ class TestStabilityResourceAndCorrectnessFixes(unittest.TestCase):
 
         # 2) KWin script must pass JSON.stringify(...) for both calls.
         js = (REPO_ROOT / "kwin-script" / "contents" / "code" / "main.js").read_text(encoding="utf-8")
-        self.assertIn("JSON.stringify(sortedVisiblePids)", js)
-        self.assertIn("JSON.stringify(sortedOtherMonPids)", js)
+        self.assertIn("JSON.stringify(sortedVisibleItems)", js)
+        self.assertIn("JSON.stringify(sortedOtherMonItems)", js)
         self.assertIn("JSON.stringify(sortedFsClasses)", js)
 
         # 3) Daemon _on_method_call parses valid JSON arrays and rejects invalid payloads cleanly.

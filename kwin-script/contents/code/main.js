@@ -32,7 +32,9 @@ let lastFocusState = {
 
 let lastVisiblePidsKey = "";
 let lastMonitorStateKey = "";
-let lastGeomDispatchMs = 0;
+let lastTrackableActiveOut = null;
+let geomDebounceTimer = null;
+let geomPendingWin = null;
 let lastDaemonInstanceId = "";
 let daemonSyncTimer = null;
 const DAEMON_SYNC_DISCONNECTED_MS = 5000;
@@ -95,6 +97,9 @@ function getScreenGeometry(win) {
 
 function isBorderlessScreenSized(win) {
     if (!win || !win.noBorder || win.skipTaskbar) {
+        return false;
+    }
+    if (win.maximizeMode && win.maximizeMode !== 0) {
         return false;
     }
     const fg = win.frameGeometry;
@@ -281,9 +286,21 @@ function isCandidateVisibleOnDesktop(win) {
     return true;
 }
 
+function sortWindowItems(itemsMap) {
+    return Array.from(itemsMap.values()).sort((a, b) => {
+        if (a.pid !== b.pid) {
+            return a.pid - b.pid;
+        }
+        return a.class < b.class ? -1 : (a.class > b.class ? 1 : 0);
+    });
+}
+
 function sendVisibleWindows(force) {
     const activeWin = workspace.activeWindow;
-    const activeOut = activeWin && isTrackableWindow(activeWin) ? outputKey(activeWin) : null;
+    if (activeWin && isTrackableWindow(activeWin)) {
+        lastTrackableActiveOut = outputKey(activeWin);
+    }
+    const activeOut = lastTrackableActiveOut;
 
     let ordered = [];
     try {
@@ -312,8 +329,8 @@ function sendVisibleWindows(force) {
         byOutput.get(ok).push(w);
     }
 
-    const visiblePidSet = new Set();
-    const otherMonitorFullPidSet = new Set();
+    const visibleItemsMap = new Map();
+    const otherMonitorFullMap = new Map();
     const visibleFullscreenClassSet = new Set();
 
     for (const [outKey, winList] of byOutput.entries()) {
@@ -328,18 +345,17 @@ function sendVisibleWindows(force) {
 
             if (!occluded) {
                 const pid = typeof w.pid === "number" && w.pid > 0 ? Math.trunc(w.pid) : 0;
-                if (pid > 0) {
-                    visiblePidSet.add(pid);
-                    // Only protect a fullscreen/maximized top window on a DIFFERENT monitor from activeWin.
+                const cls = safeString(w.resourceClass);
+                if (pid > 0 || cls.length > 0) {
+                    const entryKey = String(pid) + ":" + cls;
+                    visibleItemsMap.set(entryKey, { pid: pid, class: cls });
+                    // Protect a fullscreen/maximized top window on a DIFFERENT monitor from activeWin.
                     if (activeOut !== null && outKey !== activeOut && isWindowMaximizedOrFull(w)) {
-                        otherMonitorFullPidSet.add(pid);
+                        otherMonitorFullMap.set(entryKey, { pid: pid, class: cls });
                     }
                 }
-                if (isWindowFullscreen(w)) {
-                    const cls = safeString(w.resourceClass);
-                    if (cls.length > 0) {
-                        visibleFullscreenClassSet.add(cls);
-                    }
+                if (isWindowFullscreen(w) && cls.length > 0) {
+                    visibleFullscreenClassSet.add(cls);
                 }
             }
 
@@ -353,23 +369,25 @@ function sendVisibleWindows(force) {
     }
 
     const forceSend = force === true;
-    const sortedVisiblePids = Array.from(visiblePidSet).sort((a, b) => a - b);
-    const visKey = sortedVisiblePids.join(",");
-    if (forceSend || visKey !== lastVisiblePidsKey) {
-        lastVisiblePidsKey = visKey;
+    const sortedVisibleItems = sortWindowItems(visibleItemsMap);
+    const visPayload = JSON.stringify(sortedVisibleItems);
+    if (forceSend || visPayload !== lastVisiblePidsKey) {
+        lastVisiblePidsKey = visPayload;
         // KWin 6 callDBus marshals JS arrays as D-Bus "av"; pass JSON strings instead.
         callDBus(
             DBUS_SERVICE,
             DBUS_PATH,
             DBUS_IFACE,
             "OnVisibleWindowsChanged",
-            JSON.stringify(sortedVisiblePids)
+            visPayload
         );
     }
 
-    const sortedOtherMonPids = Array.from(otherMonitorFullPidSet).sort((a, b) => a - b);
+    const sortedOtherMonItems = sortWindowItems(otherMonitorFullMap);
     const sortedFsClasses = Array.from(visibleFullscreenClassSet).sort();
-    const monKey = sortedOtherMonPids.join(",") + "|" + sortedFsClasses.join(",");
+    const otherPayload = JSON.stringify(sortedOtherMonItems);
+    const fsPayload = JSON.stringify(sortedFsClasses);
+    const monKey = otherPayload + "|" + fsPayload;
     if (forceSend || monKey !== lastMonitorStateKey) {
         lastMonitorStateKey = monKey;
         callDBus(
@@ -377,8 +395,8 @@ function sendVisibleWindows(force) {
             DBUS_PATH,
             DBUS_IFACE,
             "OnMonitorStateChanged",
-            JSON.stringify(sortedOtherMonPids),
-            JSON.stringify(sortedFsClasses)
+            otherPayload,
+            fsPayload
         );
     }
 }
@@ -419,7 +437,8 @@ function sendWindowTracked(win) {
     }
     const pid = typeof win.pid === "number" && win.pid > 0 ? Math.trunc(win.pid) : 0;
     const resourceClass = safeString(win.resourceClass);
-    if (pid <= 0 || resourceClass.length === 0) {
+    const key = windowKey(win);
+    if (resourceClass.length === 0 || (pid <= 0 && key.length === 0)) {
         return;
     }
     callDBus(
@@ -428,12 +447,15 @@ function sendWindowTracked(win) {
         DBUS_IFACE,
         "OnWindowTracked",
         pid,
-        resourceClass
+        resourceClass,
+        key
     );
 }
 
-function sendWindowClosed(pid) {
-    if (typeof pid !== "number" || pid <= 0) {
+function sendWindowClosed(pid, key) {
+    const normalizedPid = typeof pid === "number" && pid > 0 ? Math.trunc(pid) : 0;
+    const normalizedKey = safeString(key);
+    if (normalizedPid <= 0 && normalizedKey.length === 0) {
         return;
     }
     callDBus(
@@ -441,7 +463,8 @@ function sendWindowClosed(pid) {
         DBUS_PATH,
         DBUS_IFACE,
         "OnWindowClosed",
-        Math.trunc(pid)
+        normalizedPid,
+        normalizedKey
     );
 }
 
@@ -486,16 +509,16 @@ function sendWindowWake(win, reason) {
 
 function notifyForActiveWindow(win) {
     if (!win || !isTrackableWindow(win)) {
-        sendFocusChanged(0, "", false);
         sendVisibleWindows(true);
+        sendFocusChanged(0, "", false);
         return;
     }
     const pid = typeof win.pid === "number" && win.pid > 0 ? Math.trunc(win.pid) : 0;
     const resourceClass = safeString(win.resourceClass);
     const isFs = isWindowFullscreen(win);
     sendWindowTracked(win);
-    sendFocusChanged(pid, resourceClass, isFs);
     sendVisibleWindows(true);
+    sendFocusChanged(pid, resourceClass, isFs);
 }
 
 function windowKey(win) {
@@ -540,12 +563,25 @@ function registerWindow(win) {
             if (win.move || win.resize) {
                 return;
             }
-            const now = Date.now();
-            if (now - lastGeomDispatchMs < GEOMETRY_THROTTLE_MS) {
+            if (typeof QTimer === "undefined") {
+                onStateChanged();
                 return;
             }
-            lastGeomDispatchMs = now;
-            onStateChanged();
+            geomPendingWin = win;
+            if (!geomDebounceTimer) {
+                geomDebounceTimer = new QTimer();
+                geomDebounceTimer.singleShot = true;
+                geomDebounceTimer.timeout.connect(() => {
+                    const pending = geomPendingWin;
+                    geomPendingWin = null;
+                    if (pending && workspace.activeWindow === pending) {
+                        notifyForActiveWindow(pending);
+                    } else {
+                        sendVisibleWindows(false);
+                    }
+                });
+            }
+            geomDebounceTimer.start(GEOMETRY_THROTTLE_MS);
         });
     }
     if (win.interactiveMoveResizeFinished) {
@@ -554,8 +590,8 @@ function registerWindow(win) {
     if (win.maximizedChanged) {
         win.maximizedChanged.connect(onStateChanged);
     }
-    if (win.noBorderChanged) {
-        win.noBorderChanged.connect(onStateChanged);
+    if (win.decorationPolicyChanged) {
+        win.decorationPolicyChanged.connect(onStateChanged);
     }
     if (win.minimizedChanged) {
         win.minimizedChanged.connect(() => {
@@ -564,6 +600,9 @@ function registerWindow(win) {
             }
             sendVisibleWindows(false);
         });
+    }
+    if (win.hiddenChanged) {
+        win.hiddenChanged.connect(() => sendVisibleWindows(false));
     }
     if (win.demandsAttentionChanged) {
         win.demandsAttentionChanged.connect(() => {
@@ -574,6 +613,9 @@ function registerWindow(win) {
     }
     if (win.desktopsChanged) {
         win.desktopsChanged.connect(() => sendVisibleWindows(false));
+    }
+    if (win.activitiesChanged) {
+        win.activitiesChanged.connect(() => sendVisibleWindows(false));
     }
     if (win.outputChanged) {
         win.outputChanged.connect(() => sendVisibleWindows(false));
@@ -595,18 +637,8 @@ function unregisterWindow(win) {
     const entry = connectedWindows.get(key);
     connectedWindows.delete(key);
 
-    if (entry && entry.pid > 0) {
-        // Only notify closed if no other tracked window shares the same PID.
-        let stillOpen = false;
-        for (const other of connectedWindows.values()) {
-            if (other.pid === entry.pid) {
-                stillOpen = true;
-                break;
-            }
-        }
-        if (!stillOpen) {
-            sendWindowClosed(entry.pid);
-        }
+    if (entry) {
+        sendWindowClosed(entry.pid, key);
     }
 
     if (!workspace.activeWindow || workspace.activeWindow === win) {

@@ -1138,5 +1138,176 @@ class TestPhase2CoreTrackingAndVisibility(unittest.TestCase):
             ctrl.on_visible_windows_changed([200])
             self.assertEqual(ctrl._postpone_streaks.get(u_scope), 3)
 
+
+class TestPhase2KWinScriptFixes(unittest.TestCase):
+    def test_kwin_connects_decoration_policy_hidden_and_activities_changed(self) -> None:
+        js = (REPO_ROOT / "kwin-script" / "contents" / "code" / "main.js").read_text(encoding="utf-8")
+        self.assertIn("decorationPolicyChanged", js)
+        self.assertNotIn("noBorderChanged", js)
+        self.assertIn("hiddenChanged", js)
+        self.assertIn("activitiesChanged", js)
+
+    def test_kwin_trailing_edge_geometry_debounce_dispatches_final_state(self) -> None:
+        result = _run_main_js_harness("""
+            const w = makeWindow({
+                pid: 101,
+                resourceClass: 'discord',
+                internalId: 'w1',
+                frameGeometry: { x: 0, y: 0, width: 800, height: 600 },
+            });
+            windows.push(w);
+            workspace.activeWindow = w;
+            vm.runInContext(code, sandbox);
+            dbusCalls.length = 0;
+
+            // Fire 3 rapid geometry changes; final one makes window fullscreen borderless
+            w.noBorder = true;
+            w.frameGeometry = { x: 0, y: 0, width: 1000, height: 700 };
+            w.frameGeometryChanged.emit();
+            w.frameGeometry = { x: 0, y: 0, width: 1500, height: 900 };
+            w.frameGeometryChanged.emit();
+            w.frameGeometry = { x: 0, y: 0, width: 1920, height: 1080 };
+            w.frameGeometryChanged.emit();
+
+            const beforeTimer = dbusCalls.filter(c => c.method === 'OnFocusChanged');
+            for (const t of timers) {
+                if (t.singleShot && t.active) t.trigger();
+            }
+            const afterTimer = dbusCalls.filter(c => c.method === 'OnFocusChanged');
+            console.log(JSON.stringify({ beforeTimer, afterTimer }));
+        """)
+        self.assertEqual(len(result["afterTimer"]), 1)
+        self.assertEqual(result["afterTimer"][0]["args"][2], True)
+
+    def test_kwin_notify_for_active_window_emits_visible_before_focus(self) -> None:
+        result = _run_main_js_harness("""
+            const w = makeWindow({ pid: 101, resourceClass: 'discord', internalId: 'w1' });
+            windows.push(w);
+            workspace.activeWindow = w;
+            vm.runInContext(code, sandbox);
+            const methods = dbusCalls.map(c => c.method);
+            console.log(JSON.stringify({ methods }));
+        """)
+        methods = result["methods"]
+        self.assertIn("OnVisibleWindowsChanged", methods)
+        self.assertIn("OnFocusChanged", methods)
+        self.assertLess(methods.index("OnVisibleWindowsChanged"), methods.index("OnFocusChanged"))
+        self.assertLess(methods.index("OnMonitorStateChanged"), methods.index("OnFocusChanged"))
+
+    def test_kwin_panel_click_preserves_other_monitor_fullscreen(self) -> None:
+        result = _run_main_js_harness("""
+            const out1 = { name: 'DP-1', geometry: { x: 0, y: 0, width: 1920, height: 1080 } };
+            const out2 = { name: 'DP-2', geometry: { x: 1920, y: 0, width: 1920, height: 1080 } };
+            const w1 = makeWindow({
+                pid: 200, resourceClass: 'kitty', internalId: 'w1',
+                output: out1, frameGeometry: { x: 0, y: 0, width: 1000, height: 800 },
+            });
+            const w2 = makeWindow({
+                pid: 101, resourceClass: 'discord', internalId: 'w2',
+                output: out2, frameGeometry: { x: 1920, y: 0, width: 1920, height: 1080 },
+            });
+            const panel = makeWindow({
+                pid: 300, resourceClass: 'plasmashell', internalId: 'panel1',
+                dock: true, output: out1, frameGeometry: { x: 0, y: 1040, width: 1920, height: 40 },
+            });
+            windows.push(w1, w2, panel);
+            workspace.activeWindow = w1;
+            vm.runInContext(code, sandbox);
+
+            // Now user clicks Plasma panel -> activeWindow becomes non-trackable dock
+            dbusCalls.length = 0;
+            workspace.activeWindow = panel;
+            workspace.windowActivated.emit(panel);
+            const monCalls = dbusCalls.filter(c => c.method === 'OnMonitorStateChanged');
+            console.log(JSON.stringify({ monCalls }));
+        """)
+        self.assertTrue(result["monCalls"])
+        other_items = json.loads(result["monCalls"][-1]["args"][0])
+        self.assertTrue(
+            any(
+                (isinstance(it, dict) and it.get("pid") == 101) or it == 101
+                for it in other_items
+            ),
+            f"Expected DP-2 Discord (pid 101) to stay protected on panel click, got {other_items}",
+        )
+
+    def test_kwin_maximized_csd_on_panelless_monitor_not_false_fullscreen(self) -> None:
+        result = _run_main_js_harness("""
+            const w = makeWindow({
+                pid: 101,
+                resourceClass: 'discord',
+                internalId: 'w1',
+                fullScreen: false,
+                noBorder: true,
+                maximizeMode: 3,
+                frameGeometry: { x: 0, y: 0, width: 1920, height: 1080 },
+            });
+            vm.runInContext(code, sandbox);
+            sandbox._testWin = w;
+            const isFs = vm.runInContext('isWindowFullscreen(_testWin);', sandbox);
+            console.log(JSON.stringify({ isFs }));
+        """)
+        self.assertFalse(result["isFs"])
+
+    def test_kwin_unregister_window_uses_window_key_not_pid_collision(self) -> None:
+        result = _run_main_js_harness("""
+            const w1 = makeWindow({ pid: 2, resourceClass: 'discord', internalId: 'w-discord' });
+            const w2 = makeWindow({ pid: 2, resourceClass: 'obsidian', internalId: 'w-obsidian' });
+            windows.push(w1, w2);
+            vm.runInContext(code, sandbox);
+            const tracked = dbusCalls.filter(c => c.method === 'OnWindowTracked');
+
+            dbusCalls.length = 0;
+            windows.splice(0, 1);
+            workspace.windowRemoved.emit(w1);
+            const closed = dbusCalls.filter(c => c.method === 'OnWindowClosed');
+            console.log(JSON.stringify({ tracked, closed }));
+        """)
+        self.assertEqual(len(result["tracked"]), 2)
+        self.assertEqual(result["tracked"][0]["args"], [2, "discord", "w-discord"])
+        self.assertEqual(result["closed"], [
+            {
+                "service": "org.local.FreezerCTL",
+                "path": "/FreezerCTL",
+                "iface": "org.local.FreezerCTL",
+                "method": "OnWindowClosed",
+                "args": [2, "w-discord"],
+            }
+        ])
+
+    def test_daemon_parses_both_legacy_and_enriched_visible_and_monitor_json(self) -> None:
+        from unittest import mock
+        import freezerctld
+
+        daemon = object.__new__(freezerctld.FreezerCTLDaemon)
+        daemon.controller = mock.Mock()
+        inv = mock.Mock()
+
+        daemon._on_method_call(
+            None,
+            "",
+            "/FreezerCTL",
+            freezerctld.DBUS_IFACE,
+            "OnVisibleWindowsChanged",
+            freezerctld.GLib.Variant("(s)", ('[{"pid": 2, "class": "discord"}, 101]',)),
+            inv,
+        )
+        daemon.controller.on_visible_windows_changed.assert_called_once_with(
+            [{"pid": 2, "class": "discord"}, 101]
+        )
+
+        daemon._on_method_call(
+            None,
+            "",
+            "/FreezerCTL",
+            freezerctld.DBUS_IFACE,
+            "OnMonitorStateChanged",
+            freezerctld.GLib.Variant("(ss)", ('[{"pid": 2, "class": "discord"}]', '["discord"]')),
+            inv,
+        )
+        daemon.controller.on_monitor_state_changed.assert_called_once_with(
+            [{"pid": 2, "class": "discord"}], ["discord"]
+        )
+
 if __name__ == "__main__":
     unittest.main()

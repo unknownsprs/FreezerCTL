@@ -26,7 +26,13 @@ from freezer_core import (  # noqa: E402
     is_freezable_app_unit_type,
     parse_cgroup_unit,
 )
-from test_freezer import FakeAudioInspector, FakeScheduler, FakeSystemdBackend  # noqa: E402
+from freezer_core import UnitActivitySnapshot  # noqa: E402
+from test_freezer import (  # noqa: E402
+    FakeActivityInspector,
+    FakeAudioInspector,
+    FakeScheduler,
+    FakeSystemdBackend,
+)
 
 
 class _FakeVariant:
@@ -359,6 +365,130 @@ class TestPhase1AKWinAllowlist(unittest.TestCase):
         self.assertEqual(result["callsOnError"], [])
         self.assertEqual(len(result["callsOnSuccess"]), 1)
         self.assertEqual(result["callsOnSuccess"][0]["args"], ["discord,spotify"])
+
+
+class TestPhase1BDiscordRestoreCore(unittest.TestCase):
+    def test_on_focus_changed_thaws_all_flatpak_discord_siblings_not_just_service(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, be, _sched, _store = _make_controller(tmp)
+            u_svc = "app-com.discordapp.Discord@aabbccdd11223344.service"
+            u_scope1 = "app-flatpak-com.discordapp.Discord-101.scope"
+            u_scope2 = "app-flatpak-com.discordapp.Discord-102.scope"
+            for pid, u in [(100, u_svc), (101, u_scope1), (102, u_scope2)]:
+                be.register_app(pid, u)
+                ctrl.frozen_units.add(u)
+                be.freezer_state[u] = "frozen"
+
+            # Flatpak XWayland container PID 2 does not resolve via systemd GetUnitByPID
+            ctrl.on_focus_changed(2, "discord", False)
+            for u in (u_svc, u_scope1, u_scope2):
+                self.assertNotIn(u, ctrl.frozen_units)
+                self.assertIn(u, be.thaw_calls)
+            self.assertEqual(ctrl.focused_units, {u_svc, u_scope1, u_scope2})
+
+    def test_on_focus_changed_protects_unfrozen_flatpak_xwayland_app_from_freezing_while_focused(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, be, sched, _store = _make_controller(tmp, trigger_mode="unfocused")
+            u_scope = "app-flatpak-com.discordapp.Discord-101.scope"
+            be.register_app(101, u_scope)
+
+            # Focus Discord with Flatpak container PID 2 BEFORE it is ever frozen
+            ctrl.on_focus_changed(2, "discord", False)
+            self.assertEqual(ctrl.focused_unit, u_scope)
+            self.assertIn(u_scope, ctrl.focused_units)
+            sched.advance(30)
+            self.assertNotIn(u_scope, ctrl.frozen_units)
+            self.assertEqual(be.freeze_calls, [])
+
+    def test_on_window_wake_flatpak_pid_zero_and_siblings_with_live_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, be, _sched, _store = _make_controller(tmp)
+            u_scope1 = "app-flatpak-com.discordapp.Discord-101.scope"
+            u_scope2 = "app-flatpak-com.discordapp.Discord-102.scope"
+            be.register_app(101, u_scope1)
+            be.register_app(102, u_scope2)
+            ctrl.frozen_units.add(u_scope1)
+            be.freezer_state[u_scope1] = "frozen"
+            # u_scope2 is frozen in systemd live state only (desynced from frozen_units)
+            be.freezer_state[u_scope2] = "frozen"
+
+            ok = ctrl.on_window_wake(0, "unminimized", resource_class="discord")
+            self.assertTrue(ok)
+            self.assertIn(u_scope1, be.thaw_calls)
+            self.assertIn(u_scope2, be.thaw_calls)
+            self.assertNotIn(u_scope1, ctrl.frozen_units)
+
+    def test_on_window_unresponsive_class_fallback_live_state_and_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, be, _sched, _store = _make_controller(tmp)
+            u_scope1 = "app-flatpak-com.discordapp.Discord-101.scope"
+            u_scope2 = "app-flatpak-com.discordapp.Discord-102.scope"
+            be.register_app(101, u_scope1)
+            be.register_app(102, u_scope2)
+            ctrl.frozen_units.add(u_scope1)
+            be.freezer_state[u_scope1] = "frozen"
+            be.freezer_state[u_scope2] = "frozen"
+
+            ok = ctrl.on_window_unresponsive(0, resource_class="discord")
+            self.assertTrue(ok)
+            self.assertIn(u_scope1, be.thaw_calls)
+            self.assertIn(u_scope2, be.thaw_calls)
+
+    def test_post_wake_does_not_refreeze_visible_unminimized_window_and_captures_baseline(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            be = FakeSystemdBackend()
+            sched = FakeScheduler()
+            store = StateStore(Path(tmp) / "state.json")
+            act = FakeActivityInspector()
+            u_scope = "app-flatpak-com.discordapp.Discord-101.scope"
+            be.register_app(101, u_scope)
+            be.register_app(200, "app-firefox-200.scope")
+            act.queue_snapshots(
+                u_scope,
+                [
+                    UnitActivitySnapshot(timestamp=10.0, cpu_usec=1000, read_bytes=0, write_bytes=0),
+                    UnitActivitySnapshot(timestamp=20.0, cpu_usec=2000, read_bytes=0, write_bytes=0),
+                ],
+            )
+            cfg = Config(
+                allowlist=("discord",),
+                trigger_mode="unfocused",
+                debounce_seconds=5,
+                dry_run=False,
+                skip_visible_windows=False,
+                skip_if_busy=True,
+            )
+            ctrl = FreezerController(
+                config=cfg,
+                backend=be,
+                audio_inspector=FakeAudioInspector(),
+                state_store=store,
+                scheduler=sched,
+                activity_inspector=act,
+            )
+            ctrl.on_focus_changed(200, "firefox", False)
+            ctrl.frozen_units.add(u_scope)
+            be.freezer_state[u_scope] = "frozen"
+
+            # Case 1: unminimized and visible on screen -> post_wake must NOT re-freeze it
+            ctrl.visible_pids = {101}
+            ok = ctrl.on_window_wake(101, "unminimized", resource_class="discord")
+            self.assertTrue(ok)
+            self.assertIn(u_scope, ctrl._activity_baselines)
+            sched.advance(60)
+            self.assertNotIn(u_scope, ctrl.frozen_units)
+
+            # Case 2: wake when NOT visible -> baseline captured immediately upon thaw
+            ctrl.visible_pids = set()
+            ctrl.frozen_units.add(u_scope)
+            be.freezer_state[u_scope] = "frozen"
+            ok2 = ctrl.on_window_wake(101, "demands_attention", resource_class="discord")
+            self.assertTrue(ok2)
+            self.assertIn(u_scope, ctrl._activity_baselines)
 
 if __name__ == "__main__":
     unittest.main()

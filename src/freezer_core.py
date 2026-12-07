@@ -2671,6 +2671,7 @@ class FreezerController:
         self.focused_pid: int | None = None
         self.focused_class: str = ""
         self.focused_unit: str | None = None
+        self.focused_units: set[str] = set()
         self.focused_is_fullscreen: bool = False
         self._has_focus_event: bool = False
 
@@ -2770,6 +2771,7 @@ class FreezerController:
         )
         if self.focused_unit:
             live_units.add(self.focused_unit)
+        live_units.update(self.focused_units)
         baseline_keep = set(self.postponed_units) | pending_units
         for u in list(self._activity_baselines):
             if u not in baseline_keep:
@@ -2942,62 +2944,95 @@ class FreezerController:
         self.visible_pids.discard(pid)
         self.other_monitor_fullscreen_pids.discard(pid)
 
-    def on_window_unresponsive(self, pid: int, *, now: float | None = None) -> bool:
-        """Immediately thaw a frozen unit when KWin marks its window unresponsive."""
-        if pid <= 0:
+    def _is_focused_unit(self, unit_name: str) -> bool:
+        return unit_name == self.focused_unit or unit_name in self.focused_units
+
+    def on_window_unresponsive(
+        self, pid: int, resource_class: str = "", *, now: float | None = None
+    ) -> bool:
+        """Immediately thaw frozen unit(s) when KWin marks a window unresponsive."""
+        cleaned_class = resource_class.strip()
+        if pid <= 0 and not cleaned_class:
             return False
-        unit_name = self.backend.get_unit_by_pid(pid)
-        if not unit_name:
+        primary = self.backend.get_unit_by_pid(pid) if pid > 0 else None
+        targets = self._matching_app_units(primary, cleaned_class)
+        if not targets:
             return False
         ts = time.monotonic() if now is None else now
-        self._unresponsive_cooldown_until[unit_name] = ts + UNRESPONSIVE_COOLDOWN_SECONDS
-        self._cancel_timer(unit_name)
-        if unit_name in self.frozen_units or unit_name in self.dry_run_frozen_units:
-            LOGGER.warning(
-                "KWin reported window pid=%d (%s) unresponsive; thawing immediately",
-                pid,
-                unit_name,
-            )
-            return self._thaw_unit(unit_name, reason="kwin_unresponsive")
-        return False
+        any_thawed = False
+        for unit_name in targets:
+            if cleaned_class:
+                self._unit_classes[unit_name] = cleaned_class
+            self._unresponsive_cooldown_until[unit_name] = ts + UNRESPONSIVE_COOLDOWN_SECONDS
+            self._cancel_timer(unit_name)
+            if self._is_unit_frozen_live(unit_name):
+                LOGGER.warning(
+                    "KWin reported window pid=%d (%s) unresponsive; thawing immediately",
+                    pid,
+                    unit_name,
+                )
+                if self._thaw_unit(unit_name, reason="kwin_unresponsive"):
+                    any_thawed = True
+        return any_thawed
 
     def on_window_wake(
-        self, pid: int, reason: str = "unminimized", *, now: float | None = None
+        self,
+        pid: int,
+        reason: str = "unminimized",
+        resource_class: str = "",
+        *,
+        now: float | None = None,
     ) -> bool:
-        """Immediately thaw a frozen unit when its window is unminimized or demands attention."""
-        if pid <= 0:
+        """Immediately thaw frozen unit(s) when a window is unminimized or demands attention."""
+        cleaned_class = resource_class.strip()
+        if pid <= 0 and not cleaned_class:
             return False
-        unit_name = self.backend.get_unit_by_pid(pid)
-        if not unit_name:
+        primary = self.backend.get_unit_by_pid(pid) if pid > 0 else None
+        targets = self._matching_app_units(primary, cleaned_class)
+        if not targets:
             return False
         ts = time.monotonic() if now is None else now
         cleaned_reason = reason.strip() or "unminimized"
-        self._ipc_cooldown_until[unit_name] = max(
-            self._ipc_cooldown_until.get(unit_name, 0.0),
-            ts + WINDOW_WAKE_COOLDOWN_SECONDS,
+        post_reason = (
+            "post_wake_unminimized" if cleaned_reason == "unminimized" else "post_wake"
         )
-        self._cancel_timer(unit_name)
-        self.postponed_units.pop(unit_name, None)
-        if unit_name in self.frozen_units or unit_name in self.dry_run_frozen_units:
-            LOGGER.info(
-                "Window wake (%s) for pid=%d (%s); thawing immediately",
-                cleaned_reason,
-                pid,
-                unit_name,
+        any_thawed = False
+        for unit_name in targets:
+            if cleaned_class:
+                self._unit_classes[unit_name] = cleaned_class
+            self._ipc_cooldown_until[unit_name] = max(
+                self._ipc_cooldown_until.get(unit_name, 0.0),
+                ts + WINDOW_WAKE_COOLDOWN_SECONDS,
             )
-            thawed = self._thaw_unit(unit_name, reason=f"window_{cleaned_reason}")
-            if thawed and not self.paused and unit_name != self.focused_unit:
-                cls = self._resolve_unit_class(unit_name)
-                unit_mode = self._effective_unit_mode(unit_name, cls)
-                if unit_mode == "unfocused" or self._is_fullscreen_trigger_active():
-                    recheck = max(int(WINDOW_WAKE_COOLDOWN_SECONDS) + 1, self._effective_unit_delay(unit_name, cls))
-                    self._schedule_timer(
-                        unit_name,
-                        recheck,
-                        lambda u=unit_name, c=cls: self._execute_single_freeze(u, c, reason="post_wake"),
-                    )
-            return thawed
-        return False
+            self._cancel_timer(unit_name)
+            self.postponed_units.pop(unit_name, None)
+            if self._is_unit_frozen_live(unit_name):
+                LOGGER.info(
+                    "Window wake (%s) for pid=%d (%s); thawing immediately",
+                    cleaned_reason,
+                    pid,
+                    unit_name,
+                )
+                thawed = self._thaw_unit(unit_name, reason=f"window_{cleaned_reason}")
+                if thawed:
+                    any_thawed = True
+                    self._capture_activity_baseline(unit_name)
+                    if not self.paused and not self._is_focused_unit(unit_name):
+                        cls = cleaned_class or self._resolve_unit_class(unit_name)
+                        unit_mode = self._effective_unit_mode(unit_name, cls)
+                        if unit_mode == "unfocused" or self._is_fullscreen_trigger_active():
+                            recheck = max(
+                                int(WINDOW_WAKE_COOLDOWN_SECONDS) + 1,
+                                self._effective_unit_delay(unit_name, cls),
+                            )
+                            self._schedule_timer(
+                                unit_name,
+                                recheck,
+                                lambda u=unit_name, c=cls, r=post_reason: self._execute_single_freeze(
+                                    u, c, reason=r
+                                ),
+                            )
+        return any_thawed
 
     def on_ipc_wake(
         self, unit_name: str, reason: str, *, now: float | None = None
@@ -3027,7 +3062,7 @@ class FreezerController:
                 int(cooldown),
             )
             thawed = self._thaw_unit(unit, reason=f"ipc_wake:{reason}")
-            if thawed and not self.paused and unit != self.focused_unit:
+            if thawed and not self.paused and not self._is_focused_unit(unit):
                 cls = self._resolve_unit_class(unit)
                 unit_mode = self._effective_unit_mode(unit, cls)
                 if unit_mode == "unfocused" or self._is_fullscreen_trigger_active():
@@ -3063,7 +3098,7 @@ class FreezerController:
                 int(LAUNCH_WAKE_COOLDOWN_SECONDS),
             )
             thawed = self._thaw_unit(unit, reason=f"launch_wake:{cleaned_reason}")
-            if thawed and not self.paused and unit != self.focused_unit:
+            if thawed and not self.paused and not self._is_focused_unit(unit):
                 cls = self._resolve_unit_class(unit)
                 unit_mode = self._effective_unit_mode(unit, cls)
                 if unit_mode == "unfocused" or self._is_fullscreen_trigger_active():
@@ -3205,44 +3240,56 @@ class FreezerController:
 
     def on_focus_changed(self, pid: int, resource_class: str, is_fullscreen: bool) -> None:
         cleaned_class = resource_class.strip()
-        resolved_unit: str | None = None
+        primary_unit: str | None = None
 
         self._postpone_streaks.clear()
         if pid > 0:
             if cleaned_class:
                 self.tracked_windows[pid] = cleaned_class
-            resolved_unit = self.backend.get_unit_by_pid(pid)
-        if resolved_unit is None and cleaned_class:
-            cls_tokens = app_identity_tokens(cleaned_class)
-            for candidate in sorted(self.frozen_units | self.dry_run_frozen_units):
+            primary_unit = self.backend.get_unit_by_pid(pid)
+
+        resolved_units = (
+            self._matching_app_units(primary_unit, cleaned_class)
+            if (primary_unit or cleaned_class)
+            else []
+        )
+        # Also catch tracked/frozen units whose recorded class exactly matches cleaned_class
+        if cleaned_class:
+            cls_lower = cleaned_class.lower()
+            cls_tokens = app_identity_tokens("", cleaned_class)
+            pool = (
+                set(self.backend.list_running_scopes())
+                | set(self.frozen_units)
+                | set(self.dry_run_frozen_units)
+            )
+            for candidate in sorted(pool):
+                if candidate in resolved_units or is_denylisted(candidate):
+                    continue
                 cand_cls = self._resolve_unit_class(candidate)
-                if cand_cls.lower() == cleaned_class.lower() or (
+                if cand_cls.lower() == cls_lower or (
                     cls_tokens and (cls_tokens & app_identity_tokens(candidate, cand_cls))
                 ):
-                    resolved_unit = candidate
-                    break
+                    resolved_units.append(candidate)
+            resolved_units = sorted(set(resolved_units))
 
-        # IMMEDIATE THAW: never keep the newly focused app's scope frozen.
-        if resolved_unit:
+        resolved_unit: str | None = (
+            primary_unit if primary_unit else (resolved_units[0] if resolved_units else None)
+        )
+
+        # IMMEDIATE THAW: never keep any sibling unit of the newly focused app frozen.
+        for unit in resolved_units:
             if cleaned_class:
-                self._unit_classes[resolved_unit] = cleaned_class
-            self._cancel_timer(resolved_unit)
-            self.postponed_units.pop(resolved_unit, None)
-            self._activity_baselines.pop(resolved_unit, None)
-            should_thaw = (
-                resolved_unit in self.frozen_units
-                or resolved_unit in self.dry_run_frozen_units
-            )
-            if not should_thaw and is_freezable_app_unit_type(resolved_unit):
-                live_state = self.backend.get_freezer_state(resolved_unit).strip().lower()
-                if live_state in self._FROZEN_SYSTEMD_STATES:
-                    should_thaw = True
-            if should_thaw:
-                self._thaw_unit(resolved_unit, reason="focus_gained")
+                self._unit_classes[unit] = cleaned_class
+            self._cancel_timer(unit)
+            self.postponed_units.pop(unit, None)
+            self._activity_baselines.pop(unit, None)
+            if self._is_unit_frozen_live(unit):
+                self._thaw_unit(unit, reason="focus_gained")
 
         self.focused_pid = pid if pid > 0 else None
         self.focused_class = cleaned_class
         self.focused_unit = resolved_unit
+        self.focused_units = set(resolved_units)
         self.focused_is_fullscreen = bool(is_fullscreen)
         self._has_focus_event = True
 
@@ -3337,7 +3384,7 @@ class FreezerController:
                         self._thaw_unit(unit_name, reason="fullscreen_exited")
 
         for unit_name, cls in candidates.items():
-            if unit_name == self.focused_unit:
+            if self._is_focused_unit(unit_name):
                 continue
             unit_mode = self._effective_unit_mode(unit_name, cls)
             if unit_mode == "fullscreen" and not fs_active:
@@ -3429,7 +3476,7 @@ class FreezerController:
             self._activity_baselines.pop(unit_name, None)
             self._postpone_streaks.pop(unit_name, None)
             return
-        if unit_name == self.focused_unit:
+        if self._is_focused_unit(unit_name):
             self._activity_baselines.pop(unit_name, None)
             self._postpone_streaks.pop(unit_name, None)
             return
@@ -3446,7 +3493,7 @@ class FreezerController:
             inhibited_units=None,
             inhibited_apps=None,
         )
-        if outcome == "postponed" and not self.paused and unit_name != self.focused_unit:
+        if outcome == "postponed" and not self.paused and not self._is_focused_unit(unit_name):
             delay = self._retry_delay_seconds(unit_name, resource_class)
             self._schedule_timer(
                 unit_name,
@@ -3521,7 +3568,7 @@ class FreezerController:
         tray_units: set[str] | None = None,
     ) -> str:
         eff = self.effective_config
-        if unit_name == self.focused_unit:
+        if self._is_focused_unit(unit_name):
             self.postponed_units.pop(unit_name, None)
             self._activity_baselines.pop(unit_name, None)
             self._postpone_streaks.pop(unit_name, None)
@@ -3564,10 +3611,15 @@ class FreezerController:
             if unit_name in other_mon_set:
                 return self._postpone_unit(unit_name, resource_class, "fullscreen on other monitor")
 
-        if eff.skip_visible_windows:
+        if eff.skip_visible_windows or reason == "post_wake_unminimized":
             vis_set = visible_window_units if visible_window_units is not None else self._visible_window_units()
             if unit_name in vis_set:
-                return self._postpone_unit(unit_name, resource_class, "visible on screen")
+                guard_msg = (
+                    "visible on screen"
+                    if eff.skip_visible_windows
+                    else "restored window still visible"
+                )
+                return self._postpone_unit(unit_name, resource_class, guard_msg)
 
         resolved_tray: set[str] | None = tray_units
         if resolved_tray is None and (eff.skip_tray_only_apps or eff.ipc_guard_mode == "keep_awake"):
@@ -3716,7 +3768,7 @@ class FreezerController:
                 st = "frozen"
             elif unit_name in self.dry_run_frozen_units:
                 st = "dry_run"
-            elif unit_name == self.focused_unit:
+            elif self._is_focused_unit(unit_name):
                 st = "focused"
             elif unit_name in self.postponed_units:
                 st = "postponed"
@@ -3795,7 +3847,7 @@ class FreezerController:
         eligible_now = [
             (u, c, self._effective_unit_mode(u, c))
             for u, c in sorted(candidates.items())
-            if u != self.focused_unit
+            if not self._is_focused_unit(u)
             and u not in self.frozen_units
             and u not in self.dry_run_frozen_units
         ]

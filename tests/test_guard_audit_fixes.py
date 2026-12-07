@@ -2165,5 +2165,330 @@ class TestPhase3LifecyclePowerAndDoctor(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(store.load(), set())
 
+
+class TestWholeBranchReviewFixes(unittest.TestCase):
+    def test_become_monitor_filter_allows_handshake_call_and_reply_but_drops_monitored_calls(self) -> None:
+        from unittest import mock
+        import freezerctld
+
+        class _FakeMsg:
+            def __init__(self, mtype: Any, iface: str = "", member: str = "", path: str = "", dest: str = "") -> None:
+                self._mtype = mtype
+                self._iface = iface
+                self._member = member
+                self._path = path
+                self._dest = dest
+
+            def get_message_type(self) -> Any:
+                return self._mtype
+
+            def get_interface(self) -> str:
+                return self._iface
+
+            def get_member(self) -> str:
+                return self._member
+
+            def get_path(self) -> str:
+                return self._path
+
+            def get_destination(self) -> str:
+                return self._dest
+
+        class _FilteringConn:
+            def __init__(self) -> None:
+                self.filter_fn: Any = None
+                self.closed_handlers: dict[int, Any] = {}
+                self.next_hid = 1
+
+            def set_exit_on_close(self, _v: bool) -> None:
+                pass
+
+            def add_filter(self, fn: Any) -> int:
+                self.filter_fn = fn
+                return 1
+
+            def connect(self, sig: str, fn: Any) -> int:
+                hid = self.next_hid
+                self.next_hid += 1
+                self.closed_handlers[hid] = fn
+                return hid
+
+            def disconnect(self, hid: int) -> None:
+                self.closed_handlers.pop(hid, None)
+
+            def call_sync(
+                self, _bus: str, path: str, iface: str, method: str, _params: Any, *_rest: Any
+            ) -> Any:
+                # Real GIO runs registered filter on outgoing METHOD_CALL and incoming METHOD_RETURN!
+                out_msg = _FakeMsg(freezerctld.Gio.DBusMessageType.METHOD_CALL, iface, method, path, _bus)
+                if self.filter_fn is not None:
+                    passed_out = self.filter_fn(self, out_msg, False)
+                    if passed_out is None:
+                        raise TimeoutError("Outgoing BecomeMonitor dropped by filter!")
+                    reply_msg = _FakeMsg(freezerctld.Gio.DBusMessageType.METHOD_RETURN)
+                    passed_in = self.filter_fn(self, reply_msg, True)
+                    if passed_in is None:
+                        raise TimeoutError("Incoming BecomeMonitor METHOD_RETURN dropped by filter!")
+                return None
+
+            def remove_filter(self, _fid: int) -> None:
+                self.filter_fn = None
+
+            def close_sync(self, _c: Any) -> None:
+                pass
+
+        daemon = object.__new__(freezerctld.FreezerCTLDaemon)
+        daemon._wake_bus = None
+        daemon._wake_filter_id = None
+        daemon._wake_closed_handler_id = None
+        daemon._wake_lock = __import__("threading").Lock()
+        daemon._pending_wake_keys = set()
+        daemon._priority_wake_keys = set()
+        daemon._wake_monitor_active = False
+        daemon._wake_monitor_error = ""
+        daemon._wake_monitor_reconnects = 0
+        daemon._wake_reconnect_timer_id = None
+        daemon._wake_backoff_seconds = 2
+        daemon._shutting_down = False
+        daemon.controller = mock.Mock()
+        daemon.controller.paused = False
+        daemon.controller.frozen_units = set()
+        daemon.controller.dry_run_frozen_units = set()
+        daemon.controller._pending_timers = {}
+
+        conn = _FilteringConn()
+        with (
+            mock.patch.object(freezerctld.Gio, "dbus_address_get_for_bus_sync", return_value="unix:path=/tmp/fake"),
+            mock.patch.object(freezerctld.Gio.DBusConnection, "new_for_address_sync", return_value=conn),
+        ):
+            daemon._start_dbus_wake_monitor()
+
+        self.assertTrue(daemon._wake_monitor_active, f"Monitor failed: {daemon._wake_monitor_error}")
+        # Once active, incoming monitored METHOD_CALL must return None so GIO never sends an error reply
+        mon_msg = _FakeMsg(
+            freezerctld.Gio.DBusMessageType.METHOD_CALL,
+            "org.kde.StatusNotifierItem",
+            "Activate",
+            "/StatusNotifierItem",
+            ":1.50",
+        )
+        self.assertIsNone(daemon._on_wake_dbus_message(conn, mon_msg, True))
+
+        # Stale closed signal from an older connection must NOT clobber the active _wake_bus!
+        old_conn = object()
+        daemon._on_wake_bus_closed(old_conn, True, RuntimeError("old conn closed"))
+        self.assertTrue(daemon._wake_monitor_active)
+        self.assertIs(daemon._wake_bus, conn)
+
+    def test_systemd_unit_new_and_start_job_new_actually_thaw_frozen_unit(self) -> None:
+        import freezerctld
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, be, _sched, _store = _make_controller(tmp, allowlist=("discord",), dry_run=False)
+            u_scope = "app-discord-101.scope"
+            be.register_app(101, u_scope)
+            ctrl.frozen_units.add(u_scope)
+            be.freezer_state[u_scope] = "frozen"
+
+            daemon = object.__new__(freezerctld.FreezerCTLDaemon)
+            daemon.controller = ctrl
+            daemon._systemd_reloading = False
+            daemon._systemd_reloading_until = 0.0
+
+            # 1. Reloading(False) sets grace window cleanly (requires `import time`)
+            daemon._on_systemd_reloading(
+                None, "", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                "Reloading", _FakeVariant((False,)),
+            )
+            self.assertGreater(daemon._systemd_reloading_until, 0.0)
+            daemon._systemd_reloading_until = 0.0
+
+            # 2. New instance UnitNew actually thaws the frozen unit
+            daemon._on_systemd_unit_or_job_new(
+                None, "", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                "UnitNew", _FakeVariant(("app-discord-202.scope", "/org/freedesktop/systemd1/unit/new")),
+            )
+            self.assertNotIn(u_scope, ctrl.frozen_units)
+
+            # 3. Start JobNew actually thaws the frozen unit
+            ctrl.frozen_units.add(u_scope)
+            be.freezer_state[u_scope] = "frozen"
+
+            class _StartJobBus:
+                def call_sync(self, *_args: Any, **_kwargs: Any) -> Any:
+                    return _FakeVariant(("start",))
+
+            daemon.bus = _StartJobBus()  # type: ignore[assignment]
+            daemon._on_systemd_unit_or_job_new(
+                None, "", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                "JobNew", _FakeVariant((55, "/org/freedesktop/systemd1/job/55", "app-discord-303.scope")),
+            )
+            self.assertNotIn(u_scope, ctrl.frozen_units)
+
+    def test_non_blocking_guards_postpone_instead_of_failing_open_on_stale_cache(self) -> None:
+        from unittest import mock
+        from freezer_core import PipeWireAudioInspector
+
+        with tempfile.TemporaryDirectory() as tmp:
+            be = FakeSystemdBackend()
+            u_scope = "app-discord-101.scope"
+            be.register_app(101, u_scope)
+            be.register_app(200, "app-kitty-200.scope")
+
+            nb_audio = PipeWireAudioInspector(cache_ttl=2.0, non_blocking=True)
+            # Cold cache (_cache_ts == 0.0)
+            self.assertFalse(nb_audio.is_cache_fresh())
+
+            sched = FakeScheduler()
+            ctrl = FreezerController(
+                config=Config(
+                    allowlist=("discord",),
+                    trigger_mode="unfocused",
+                    debounce_seconds=10,
+                    skip_if_playing_audio=True,
+                    skip_if_busy=False,
+                    skip_if_inhibited=False,
+                    skip_tray_only_apps=False,
+                    dry_run=False,
+                ),
+                backend=be,
+                audio_inspector=nb_audio,
+                state_store=StateStore(Path(tmp) / "state"),
+                scheduler=sched,
+            )
+            ctrl.on_focus_changed(200, "kitty", False)
+            with mock.patch("freezer_core.threading.Thread"):
+                outcome = ctrl._freeze_if_safe(u_scope, "discord", reason="unfocused")
+            # Must postpone briefly to let background refresh finish rather than freezing blindly!
+            self.assertEqual(outcome, "postponed")
+            self.assertNotIn(u_scope, ctrl.frozen_units)
+            self.assertIn("refreshing", ctrl.postponed_units.get(u_scope, "").lower())
+
+    def test_plasma65_active_inhibitions_5tuple_parsed_correctly(self) -> None:
+        from freezer_core import extract_powerdevil_inhibitors
+
+        # Plasma 6.5+ ActiveInhibitions returns a(ssssu): (what, who, why, mode, flags)
+        pd = extract_powerdevil_inhibitors(
+            [
+                ("sleep:idle", "com.discordapp.Discord.desktop", "Voice call", "block", 3),
+                ("sleep", "NetworkManager", "delay lock", "delay", 1),
+            ]
+        )
+        self.assertIn("discord", pd)
+        self.assertIn("com.discordapp.discord", pd)
+        self.assertNotIn("sleep:idle", pd)
+        self.assertNotIn("networkmanager", pd)
+
+    def test_flatpak_generic_leaf_apps_remain_eligible_and_match_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, be, _sched, _store = _make_controller(
+                tmp, allowlist=("spotify", "telegram", "brave", "bitwarden"), dry_run=False
+            )
+            cases = [
+                ("app-flatpak-com.spotify.Client-101.scope", "spotify"),
+                ("app-flatpak-org.telegram.desktop-102.scope", "telegram"),
+                ("app-flatpak-com.brave.Browser-103.scope", "brave"),
+                ("app-flatpak-com.bitwarden.desktop-104.scope", "bitwarden"),
+            ]
+            for idx, (unit, cls) in enumerate(cases, start=101):
+                be.register_app(idx, unit)
+                self.assertTrue(ctrl.is_unit_eligible(unit, cls), f"{unit} should be eligible for {cls}")
+                self.assertTrue(ctrl.is_unit_eligible(unit, ""), f"{unit} should be eligible by slug alone")
+                self.assertIn(unit, ctrl._matching_app_units(None, cls))
+
+    def test_collect_candidate_scopes_stale_pid2_does_not_wipe_other_flatpak_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl, be, _sched, _store = _make_controller(tmp, allowlist=("discord",), dry_run=False)
+            u_disc = "app-flatpak-com.discordapp.Discord-101.scope"
+            be.register_app(101, u_disc)
+
+            # Both Discord and another unmatched Flatpak report container PID 2
+            ctrl.on_window_tracked(2, "discord", window_id="w-discord")
+            ctrl.on_window_tracked(2, "ghost-flatpak", window_id="w-ghost")
+            ctrl.visible_pids.add(2)
+
+            candidates = ctrl._collect_candidate_scopes()
+            self.assertIn(u_disc, candidates)
+            self.assertIn("w-discord", ctrl._tracked_window_entries)
+            self.assertNotIn("w-ghost", ctrl._tracked_window_entries)
+            self.assertIn(2, ctrl.visible_pids)
+
+    def test_kwin_connects_decoration_changed_and_geometry_debounce_keeps_active_transition(self) -> None:
+        js = (REPO_ROOT / "kwin-script" / "contents" / "code" / "main.js").read_text(encoding="utf-8")
+        self.assertIn("decorationChanged", js)
+        self.assertIn("decorationPolicyChanged", js)
+
+        result = _run_main_js_harness("""
+            const w1 = makeWindow({
+                pid: 101,
+                resourceClass: 'discord',
+                internalId: 'w1',
+                frameGeometry: { x: 0, y: 0, width: 800, height: 600 },
+            });
+            const w2 = makeWindow({
+                pid: 202,
+                resourceClass: 'kitty',
+                internalId: 'w2',
+                frameGeometry: { x: 0, y: 0, width: 800, height: 600 },
+            });
+            windows.push(w1, w2);
+            workspace.activeWindow = w1;
+            vm.runInContext(code, sandbox);
+            dbusCalls.length = 0;
+
+            // Active window goes borderless fullscreen, then background window resizes within 150ms!
+            w1.noBorder = true;
+            w1.frameGeometry = { x: 0, y: 0, width: 1920, height: 1080 };
+            w1.frameGeometryChanged.emit();
+            w2.frameGeometry = { x: 10, y: 10, width: 700, height: 500 };
+            w2.frameGeometryChanged.emit();
+
+            for (const t of timers) {
+                if (t.singleShot && t.active) t.trigger();
+            }
+            const focusCalls = dbusCalls.filter(c => c.method === 'OnFocusChanged');
+            console.log(JSON.stringify({ focusCalls }));
+        """)
+        self.assertEqual(len(result["focusCalls"]), 1)
+        self.assertEqual(result["focusCalls"][0]["args"][2], True)
+
+    def test_minor_fixes_autostart_thaw_all_and_proc_net_unix_unconnected_stream(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        from unittest import mock
+        import freezer_core
+
+        # 1. Unconnected SOCK_STREAM with path is NOT classified as bound SOCK_DGRAM (state 7)
+        sample = (
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "0000000000000000: 00000002 00000000 00000000 0001 01 55555 /tmp/unconnected.sock\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "unix"
+            fp.write_text(sample, encoding="utf-8")
+            parsed = freezer_core.read_proc_net_unix(fp)
+            self.assertNotEqual(parsed[55555][0], 7)
+            self.assertNotEqual(parsed[55555][0], 10)
+
+        # 2. Offline thaw-all prunes exited @autostart.service reporting FreezerState=running
+        cli_path = REPO_ROOT / "src" / "freezerctl"
+        loader = importlib.machinery.SourceFileLoader("freezerctl_cli_mod2", str(cli_path))
+        spec = importlib.util.spec_from_loader("freezerctl_cli_mod2", loader)
+        assert spec is not None
+        cli_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(cli_mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state"
+            store = StateStore(state_path)
+            store.save({"app-com.discordapp.Discord@autostart.service"})
+            with (
+                mock.patch.object(cli_mod, "_call_daemon", return_value=None),
+                mock.patch.object(cli_mod, "_emergency_thaw_unit", return_value=False),
+                mock.patch.object(cli_mod, "_systemd_freezer_state", return_value="running"),
+            ):
+                ok, _msg, _thawed = cli_mod._thaw_all_action(state_path, sweep_systemd=False)
+            self.assertTrue(ok)
+            self.assertEqual(store.load(), set())
+
 if __name__ == "__main__":
     unittest.main()

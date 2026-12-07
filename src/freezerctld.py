@@ -11,6 +11,7 @@ import logging
 import signal
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -212,6 +213,7 @@ class FreezerCTLDaemon:
         self._ipc_poll_timer_id: int | None = None
         self._wake_bus: Gio.DBusConnection | None = None
         self._wake_filter_id: int | None = None
+        self._wake_closed_handler_id: int | None = None
         self._wake_monitor_active: bool = False
         self._wake_monitor_error: str = ""
         self._wake_monitor_reconnects: int = 0
@@ -685,6 +687,16 @@ class FreezerCTLDaemon:
         message: Gio.DBusMessage,
         incoming: bool,
     ) -> Gio.DBusMessage | None:
+        # Allow the BecomeMonitor() setup handshake (outgoing call + incoming reply)
+        # to pass through before the connection becomes a passive monitor.
+        if not getattr(self, "_wake_monitor_active", False):
+            if not incoming:
+                return message
+            if message.get_message_type() in (
+                Gio.DBusMessageType.METHOD_RETURN,
+                Gio.DBusMessageType.ERROR,
+            ):
+                return message
         if incoming and message.get_message_type() == Gio.DBusMessageType.METHOD_CALL:
             dest = message.get_destination() or ""
             iface = message.get_interface() or ""
@@ -745,10 +757,14 @@ class FreezerCTLDaemon:
         self._wake_reconnect_timer_id = int(GLib.timeout_add_seconds(delay, _retry))
 
     def _on_wake_bus_closed(
-        self, _connection: Any, remote_peer_vanished: bool, error: Any
+        self, connection: Any, remote_peer_vanished: bool, error: Any
     ) -> None:
+        # Ignore delayed "closed" signals from an older/replaced connection
+        if self._wake_bus is None or connection is not self._wake_bus:
+            return
         self._wake_bus = None
         self._wake_filter_id = None
+        self._wake_closed_handler_id = None
         self._wake_monitor_active = False
         detail = str(error) if error else ("peer vanished" if remote_peer_vanished else "closed")
         self._wake_monitor_error = detail
@@ -763,6 +779,8 @@ class FreezerCTLDaemon:
     def _start_dbus_wake_monitor(self) -> None:
         conn: Any = None
         filter_id: int | None = None
+        closed_hid: int | None = None
+        self._wake_monitor_active = False
         try:
             addr = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)
             conn = Gio.DBusConnection.new_for_address_sync(
@@ -774,9 +792,10 @@ class FreezerCTLDaemon:
             )
             conn.set_exit_on_close(False)
             # CRITICAL: register filter and closed handler BEFORE BecomeMonitor()
-            # so incoming monitored messages are immediately dropped and never replied to.
+            # so incoming monitored messages are immediately dropped and never replied to,
+            # while _on_wake_dbus_message passes through the Becoming handshake.
             filter_id = int(conn.add_filter(self._on_wake_dbus_message))
-            conn.connect("closed", self._on_wake_bus_closed)
+            closed_hid = int(conn.connect("closed", self._on_wake_bus_closed))
             rules = self._build_wake_monitor_rules()
             conn.call_sync(
                 "org.freedesktop.DBus",
@@ -790,6 +809,7 @@ class FreezerCTLDaemon:
                 None,
             )
             self._wake_filter_id = filter_id
+            self._wake_closed_handler_id = closed_hid
             self._wake_bus = conn
             self._wake_monitor_active = True
             self._wake_monitor_error = ""
@@ -800,8 +820,11 @@ class FreezerCTLDaemon:
             self._wake_monitor_error = str(exc)
             self._wake_bus = None
             self._wake_filter_id = None
+            self._wake_closed_handler_id = None
             if conn is not None:
                 try:
+                    if closed_hid is not None and hasattr(conn, "disconnect"):
+                        conn.disconnect(closed_hid)
                     if filter_id is not None:
                         conn.remove_filter(filter_id)
                     conn.close_sync(None)
@@ -974,6 +997,18 @@ class FreezerCTLDaemon:
             self._subscribe_tray_events()
             self._subscribe_systemd_launch_events()
             self._start_dbus_wake_monitor()
+            # Pre-warm non-blocking guard caches asynchronously on startup
+            for insp in (
+                getattr(self, "tray", None),
+                getattr(self, "audio", None),
+                getattr(self, "inhibitors", None),
+            ):
+                trig = getattr(insp, "trigger_refresh", None)
+                if callable(trig):
+                    try:
+                        trig()
+                    except Exception:
+                        pass
             self._monitor_timer_id = int(GLib.timeout_add_seconds(2, self._on_monitor_tick))
             self._ipc_poll_timer_id = int(GLib.timeout_add(300, self._on_ipc_poll_tick))
 
@@ -1050,6 +1085,9 @@ class FreezerCTLDaemon:
             self._wake_reconnect_timer_id = None
         if self._wake_bus is not None:
             try:
+                closed_hid = getattr(self, "_wake_closed_handler_id", None)
+                if closed_hid is not None and hasattr(self._wake_bus, "disconnect"):
+                    self._wake_bus.disconnect(closed_hid)
                 if self._wake_filter_id is not None:
                     self._wake_bus.remove_filter(self._wake_filter_id)
                 self._wake_bus.close_sync(None)
@@ -1057,6 +1095,7 @@ class FreezerCTLDaemon:
                 pass
             self._wake_bus = None
             self._wake_filter_id = None
+            self._wake_closed_handler_id = None
         self._wake_monitor_active = False
         try:
             self._wake_executor.shutdown(wait=False, cancel_futures=True)

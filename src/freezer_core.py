@@ -224,6 +224,24 @@ _GENERIC_IDENTITY_SEGMENTS: frozenset[str] = frozenset(
 )
 
 
+def _meaningful_dotted_segment(val: str) -> str | None:
+    """Extract the most specific non-generic segment from a reverse-DNS identifier.
+
+    Handles both normal leaves (``com.discordapp.discord`` -> ``discord``) and generic
+    leaves (``com.spotify.client`` -> ``spotify``, ``org.telegram.desktop`` -> ``telegram``).
+    """
+    parts = [p.strip("-@._ ") for p in val.split(".") if p.strip("-@._ ")]
+    if len(parts) < 2:
+        return None
+    # Skip index 0 TLD (com/org/net/io/...) when there are 3+ reverse-DNS parts
+    min_idx = 1 if len(parts) >= 3 else 0
+    for idx in range(len(parts) - 1, min_idx - 1, -1):
+        seg = parts[idx]
+        if len(seg) >= 3 and seg not in _GENERIC_IDENTITY_SEGMENTS:
+            return seg
+    return None
+
+
 def app_identity_tokens(unit_name: str, resource_class: str = "") -> set[str]:
     """Return normalized app identity tokens for matching new launches against frozen units."""
     tokens: set[str] = set()
@@ -239,9 +257,9 @@ def app_identity_tokens(unit_name: str, resource_class: str = "") -> set[str]:
             return
         tokens.add(val)
         if "." in val:
-            leaf = val.rsplit(".", 1)[-1].strip("-@._ ")
-            if len(leaf) >= 3 and leaf not in _GENERIC_IDENTITY_SEGMENTS:
-                tokens.add(leaf)
+            seg = _meaningful_dotted_segment(val)
+            if seg:
+                tokens.add(seg)
         if "_" in val:
             leaf = val.rsplit("_", 1)[-1].strip("-@._ ")
             if len(leaf) >= 3 and leaf not in _GENERIC_IDENTITY_SEGMENTS:
@@ -292,11 +310,15 @@ def _allowlist_candidates(raw: str) -> list[str]:
     normalized = raw.strip().lower()
     if not normalized:
         return []
+    if normalized.endswith(".desktop"):
+        normalized = normalized[:-8].strip()
+    if not normalized:
+        return []
     candidates = [normalized]
     if "." in normalized:
-        leaf = normalized.rsplit(".", 1)[-1].strip()
-        if leaf and leaf not in _GENERIC_IDENTITY_SEGMENTS and leaf not in candidates:
-            candidates.append(leaf)
+        seg = _meaningful_dotted_segment(normalized)
+        if seg and seg not in candidates:
+            candidates.append(seg)
     return candidates
 
 
@@ -1073,12 +1095,28 @@ def _inhibitor_app_tokens(raw_app: str) -> set[str]:
 def extract_powerdevil_inhibitors(
     raw_inhibitions: list[list[Any] | tuple[Any, ...]],
 ) -> dict[str, str]:
-    """Map normalized app identifiers from KDE PowerDevil/ScreenSaver inhibitions to reasons."""
+    """Map normalized app identifiers from KDE PowerDevil/ScreenSaver inhibitions to reasons.
+
+    Supports:
+    - Plasma 6.5+ ``ActiveInhibitions`` ``a(ssssu)``: ``(what, who, why, mode, flags)``
+    - 3-tuple ``(cookie, app, reason)``
+    - Legacy PowerDevil ``ListInhibitions`` ``a(ss)``: ``(app, reason)``
+    """
     inhibited: dict[str, str] = {}
     for entry in raw_inhibitions:
         if len(entry) < 2:
             continue
-        if len(entry) >= 3 and isinstance(entry[0], int) and not isinstance(entry[0], bool):
+        if (
+            len(entry) >= 4
+            and isinstance(entry[0], str)
+            and isinstance(entry[3], str)
+        ):
+            mode = str(entry[3]).strip().lower()
+            if mode == "delay":
+                continue
+            raw_app = str(entry[1]).strip()
+            raw_reason = str(entry[2]).strip() or "active inhibition"
+        elif len(entry) >= 3 and isinstance(entry[0], int) and not isinstance(entry[0], bool):
             raw_app = str(entry[1]).strip()
             raw_reason = str(entry[2]).strip() or "active inhibition"
         else:
@@ -1498,7 +1536,7 @@ def read_proc_net_unix(path: Path = Path("/proc/net/unix")) -> dict[int, tuple[i
         elif st == 0x03:
             state = 1
         else:
-            state = 7
+            state = 0
         results[inode] = (state, 0, sock_path)
     return results
 
@@ -1571,6 +1609,32 @@ class LinuxTrayInspector:
         except Exception:
             self._bus = None
 
+    def is_cache_fresh(self) -> bool:
+        if not bool(getattr(self, "_non_blocking", False)):
+            return True
+        now = time.monotonic()
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                return self._cache_ts > 0.0 and (now - self._cache_ts) < self._cache_ttl
+        return self._cache_ts > 0.0 and (now - self._cache_ts) < self._cache_ttl
+
+    def trigger_refresh(self) -> None:
+        if not bool(getattr(self, "_non_blocking", False)):
+            return
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._lock = lock
+        with lock:
+            if not getattr(self, "_refreshing", False):
+                self._refreshing = True
+                threading.Thread(
+                    target=self._bg_refresh,
+                    name="freezer-tray-refresh",
+                    daemon=True,
+                ).start()
+
     def invalidate(self) -> None:
         lock = getattr(self, "_lock", None)
         if lock is not None:
@@ -1578,6 +1642,8 @@ class LinuxTrayInspector:
                 self._cache_ts = 0.0
         else:
             self._cache_ts = 0.0
+        if bool(getattr(self, "_non_blocking", False)):
+            self.trigger_refresh()
 
     def _query_tray_sync(self) -> tuple[set[int], bool]:
         if self._bus is None or self._Gio is None or self._GLib is None:
@@ -2088,6 +2154,29 @@ class PipeWireAudioInspector:
         finally:
             with self._lock:
                 self._refreshing = False
+
+    def is_cache_fresh(self) -> bool:
+        if not self._non_blocking:
+            return True
+        now = time.monotonic()
+        with self._lock:
+            return (
+                self._cache_ttl > 0.0
+                and self._cache_ts > 0.0
+                and (now - self._cache_ts) < self._cache_ttl
+            )
+
+    def trigger_refresh(self) -> None:
+        if not self._non_blocking:
+            return
+        with self._lock:
+            if not self._refreshing:
+                self._refreshing = True
+                threading.Thread(
+                    target=self._bg_refresh,
+                    name="freezer-audio-refresh",
+                    daemon=True,
+                ).start()
 
     def get_active_audio_targets(self) -> tuple[set[int], set[str]]:
         now = time.monotonic()
@@ -2687,6 +2776,15 @@ class DesktopInhibitorInspector:
 
         return InhibitorSnapshot(blocking_pids=blocking_pids, inhibited_apps=inhibited_apps)
 
+    def is_cache_fresh(self) -> bool:
+        if self._cache is not None:
+            return self._cache.is_fresh()
+        return True
+
+    def trigger_refresh(self) -> None:
+        if self._cache is not None:
+            self._cache.trigger_refresh()
+
     def get_inhibitors(self) -> InhibitorSnapshot:
         if self._cache is not None:
             return self._cache.get()
@@ -2713,6 +2811,25 @@ class _AsyncRefreshCache:
         self._value = initial_value
         self._cache_ts: float = 0.0
         self._refreshing: bool = False
+
+    def is_fresh(self, *, now: float | None = None) -> bool:
+        if not self._non_blocking:
+            return True
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            return self._cache_ts > 0.0 and (ts - self._cache_ts) < self._ttl_seconds
+
+    def trigger_refresh(self) -> None:
+        if not self._non_blocking:
+            return
+        with self._lock:
+            if not self._refreshing:
+                self._refreshing = True
+                threading.Thread(
+                    target=self._run_background_refresh,
+                    name=self._name,
+                    daemon=True,
+                ).start()
 
     def get(self, *, now: float | None = None) -> Any:
         ts = time.monotonic() if now is None else now
@@ -2749,6 +2866,8 @@ class _AsyncRefreshCache:
                 self._cache_ts = end_ts
         except Exception as exc:
             LOGGER.warning("Background refresh %s failed: %s", self._name, exc)
+            with self._lock:
+                self._cache_ts = time.monotonic()
         finally:
             with self._lock:
                 self._refreshing = False
@@ -3170,8 +3289,11 @@ class FreezerController:
             unit_classes = [
                 cls
                 for pid, cls in self.tracked_windows.items()
-                if self.backend.get_unit_by_pid(pid) == unit_name
+                if self.backend.get_unit_by_pid(pid) == unit_name and cls
             ]
+            cached_cls = self._unit_classes.get(unit_name)
+            if cached_cls and cached_cls not in unit_classes:
+                unit_classes.append(cached_cls)
             still_eligible = (
                 any(self.is_unit_eligible(unit_name, cls) for cls in unit_classes)
                 if unit_classes
@@ -3807,6 +3929,8 @@ class FreezerController:
             self._activity_baselines[unit_name] = snap
 
     def _retry_delay_seconds(self, unit_name: str = "", resource_class: str = "") -> int:
+        if unit_name and self.postponed_units.get(unit_name, "").startswith("refreshing "):
+            return 1
         base = self._effective_unit_delay(unit_name, resource_class) if unit_name else self.effective_config.debounce_seconds
         streak = self._postpone_streaks.get(unit_name, 0) if unit_name else 0
         return min(60, max(base, 5) * (2 ** min(streak, 4)))
@@ -3890,16 +4014,14 @@ class FreezerController:
     def _collect_candidate_scopes(self) -> dict[str, str]:
         """Resolve all known allowlisted background app units from KWin windows and systemd."""
         candidates: dict[str, str] = {}
-        stale_pids: list[int] = []
-
-        tracked_pairs: list[tuple[int, str]] = list(self._tracked_window_entries.values())
-        seen_pids = {p for p, _ in tracked_pairs if p > 0}
-        for pid, cls in list(self.tracked_windows.items()):
-            if pid not in seen_pids:
-                tracked_pairs.append((pid, cls))
+        stale_entry_keys: list[str] = []
+        stale_legacy_pids: list[int] = []
 
         running_pool = set(self.backend.list_running_scopes())
-        for pid, cls in tracked_pairs:
+        seen_entry_pids: set[int] = set()
+        for win_key, (pid, cls) in list(self._tracked_window_entries.items()):
+            if pid > 0:
+                seen_entry_pids.add(pid)
             unit = self.backend.get_unit_by_pid(pid) if pid > 0 else None
             if not unit:
                 matched = self._matching_app_units(None, cls, pool=running_pool) if cls else []
@@ -3908,16 +4030,42 @@ class FreezerController:
                         if self.is_unit_eligible(m, cls):
                             candidates[m] = cls
                 elif pid > 0:
-                    stale_pids.append(pid)
+                    stale_entry_keys.append(win_key)
                 continue
             if self.is_unit_eligible(unit, cls):
                 candidates[unit] = cls
 
-        for pid in stale_pids:
+        for pid, cls in list(self.tracked_windows.items()):
+            if pid in seen_entry_pids:
+                continue
+            unit = self.backend.get_unit_by_pid(pid) if pid > 0 else None
+            if not unit:
+                matched = self._matching_app_units(None, cls, pool=running_pool) if cls else []
+                if matched:
+                    for m in matched:
+                        if self.is_unit_eligible(m, cls):
+                            candidates[m] = cls
+                elif pid > 0:
+                    stale_legacy_pids.append(pid)
+                continue
+            if self.is_unit_eligible(unit, cls):
+                candidates[unit] = cls
+
+        if stale_entry_keys:
+            removed_pids: set[int] = set()
+            for key in stale_entry_keys:
+                entry = self._tracked_window_entries.pop(key, None)
+                if entry is not None and entry[0] > 0:
+                    removed_pids.add(entry[0])
+            still_present_pids = {p for p, _ in self._tracked_window_entries.values() if p > 0}
+            for pid in removed_pids:
+                if pid not in still_present_pids:
+                    self.visible_pids.discard(pid)
+            self._sync_tracked_windows_mirror()
+
+        for pid in stale_legacy_pids:
             self.tracked_windows.pop(pid, None)
             self.visible_pids.discard(pid)
-            for k in [k for k, (p, _) in self._tracked_window_entries.items() if p == pid]:
-                self._tracked_window_entries.pop(k, None)
 
         # Also discover allowlisted app-* units started before the daemon launched.
         for scope in self.backend.list_running_scopes():
@@ -4124,6 +4272,12 @@ class FreezerController:
 
         resolved_tray: set[str] | None = tray_units
         if resolved_tray is None and (eff.skip_tray_only_apps or eff.ipc_guard_mode == "keep_awake"):
+            tray_fresh_fn = getattr(self.tray_inspector, "is_cache_fresh", None)
+            if callable(tray_fresh_fn) and not tray_fresh_fn():
+                trig = getattr(self.tray_inspector, "trigger_refresh", None)
+                if callable(trig):
+                    trig()
+                return self._postpone_unit(unit_name, resource_class, "refreshing tray guard")
             t_set, t_avail = self._tray_units()
             resolved_tray = t_set if t_avail else None
 
@@ -4147,12 +4301,25 @@ class FreezerController:
                 return self._postpone_unit(unit_name, resource_class, f"background service ({svc_reason})")
 
         if eff.skip_if_playing_audio:
+            if audio_units is None:
+                audio_fresh_fn = getattr(self.audio_inspector, "is_cache_fresh", None)
+                if callable(audio_fresh_fn) and not audio_fresh_fn():
+                    trig = getattr(self.audio_inspector, "trigger_refresh", None)
+                    if callable(trig):
+                        trig()
+                    return self._postpone_unit(unit_name, resource_class, "refreshing audio guard")
             resolved_audio = audio_units if audio_units is not None else self._active_audio_units()
             if unit_name in resolved_audio:
                 return self._postpone_unit(unit_name, resource_class, "active audio stream")
 
         if eff.skip_if_inhibited:
             if inhibited_units is None or inhibited_apps is None:
+                inh_fresh_fn = getattr(self.inhibitor_inspector, "is_cache_fresh", None)
+                if callable(inh_fresh_fn) and not inh_fresh_fn():
+                    trig = getattr(self.inhibitor_inspector, "trigger_refresh", None)
+                    if callable(trig):
+                        trig()
+                    return self._postpone_unit(unit_name, resource_class, "refreshing inhibitor guard")
                 resolved_inh_units, resolved_inh_apps = self._collect_inhibitor_context()
             else:
                 resolved_inh_units, resolved_inh_apps = inhibited_units, inhibited_apps
@@ -4385,11 +4552,25 @@ class FreezerController:
                     "dry_run": eff.dry_run,
                 }
 
-        audio_units = self._active_audio_units()
-        inhibited_units, inhibited_apps = self._collect_inhibitor_context()
+        audio_fresh_fn = getattr(self.audio_inspector, "is_cache_fresh", None)
+        audio_units = (
+            self._active_audio_units()
+            if not (callable(audio_fresh_fn) and not audio_fresh_fn())
+            else None
+        )
+        inh_fresh_fn = getattr(self.inhibitor_inspector, "is_cache_fresh", None)
+        if callable(inh_fresh_fn) and not inh_fresh_fn():
+            inhibited_units, inhibited_apps = None, None
+        else:
+            inhibited_units, inhibited_apps = self._collect_inhibitor_context()
         open_units = self._open_window_units()
         visible_units = self._visible_window_units() if eff.skip_visible_windows else set()
-        tray_units, tray_avail = self._tray_units()
+        tray_fresh_fn = getattr(self.tray_inspector, "is_cache_fresh", None)
+        if callable(tray_fresh_fn) and not tray_fresh_fn():
+            tray_units_arg: set[str] | None = None
+        else:
+            tray_units, tray_avail = self._tray_units()
+            tray_units_arg = tray_units if tray_avail else None
 
         frozen_now: list[str] = []
         postponed_now: dict[str, str] = {}
@@ -4405,7 +4586,7 @@ class FreezerController:
                 inhibited_apps=inhibited_apps,
                 open_window_units=open_units,
                 visible_window_units=visible_units,
-                tray_units=tray_units if tray_avail else None,
+                tray_units=tray_units_arg,
             )
             if outcome == "frozen":
                 frozen_now.append(unit_name)

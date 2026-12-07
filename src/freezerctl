@@ -262,7 +262,7 @@ def _thaw_all_action(
         if _emergency_thaw_unit(unit_name):
             if unit_name not in thawed:
                 thawed.append(unit_name)
-        elif _systemd_freezer_state(unit_name).strip().lower() != "not-found":
+        elif _systemd_freezer_state(unit_name).strip().lower() not in ("not-found", "running"):
             failed.add(unit_name)
 
     # Safety net: sweep systemd directly for any app units still stuck in a frozen state
@@ -272,7 +272,7 @@ def _thaw_all_action(
             if unit_name not in thawed:
                 if _emergency_thaw_unit(unit_name):
                     thawed.append(unit_name)
-                elif _systemd_freezer_state(unit_name).strip().lower() != "not-found":
+                elif _systemd_freezer_state(unit_name).strip().lower() not in ("not-found", "running"):
                     failed.add(unit_name)
 
     if failed:

@@ -375,7 +375,10 @@ def _default_probe_inhibitors() -> tuple[bool, bool, int]:
                 if hasattr(raw, "unpack"):
                     raw = raw.unpack()
                 if isinstance(raw, (list, tuple)):
-                    pd_items = list(raw)
+                    pd_items = [
+                        e for e in raw
+                        if not (len(e) >= 4 and isinstance(e[3], str) and e[3].strip().lower() == "delay")
+                    ]
             except Exception:
                 pd_items = None
             if pd_items is None:

@@ -35,6 +35,7 @@ let lastMonitorStateKey = "";
 let lastTrackableActiveOut = null;
 let geomDebounceTimer = null;
 let geomPendingWin = null;
+let geomActiveDirty = false;
 let lastDaemonInstanceId = "";
 let daemonSyncTimer = null;
 const DAEMON_SYNC_DISCONNECTED_MS = 5000;
@@ -568,14 +569,20 @@ function registerWindow(win) {
                 return;
             }
             geomPendingWin = win;
+            if (workspace.activeWindow === win) {
+                geomActiveDirty = true;
+            }
             if (!geomDebounceTimer) {
                 geomDebounceTimer = new QTimer();
                 geomDebounceTimer.singleShot = true;
                 geomDebounceTimer.timeout.connect(() => {
                     const pending = geomPendingWin;
+                    const activeDirty = geomActiveDirty;
                     geomPendingWin = null;
-                    if (pending && workspace.activeWindow === pending) {
-                        notifyForActiveWindow(pending);
+                    geomActiveDirty = false;
+                    const active = workspace.activeWindow;
+                    if ((activeDirty || (pending && active === pending)) && active && isTrackableWindow(active)) {
+                        notifyForActiveWindow(active);
                     } else {
                         sendVisibleWindows(false);
                     }
@@ -589,6 +596,9 @@ function registerWindow(win) {
     }
     if (win.maximizedChanged) {
         win.maximizedChanged.connect(onStateChanged);
+    }
+    if (win.decorationChanged) {
+        win.decorationChanged.connect(onStateChanged);
     }
     if (win.decorationPolicyChanged) {
         win.decorationPolicyChanged.connect(onStateChanged);
@@ -632,6 +642,9 @@ function registerWindow(win) {
 function unregisterWindow(win) {
     if (!win) {
         return;
+    }
+    if (geomPendingWin === win) {
+        geomPendingWin = null;
     }
     const key = windowKey(win);
     const entry = connectedWindows.get(key);

@@ -915,66 +915,128 @@ def is_active_download_path(path: str) -> bool:
     return any(lower.endswith(suffix) for suffix in ACTIVE_DOWNLOAD_SUFFIXES)
 
 
-def parse_pw_dump_active_audio_pids(raw_json: str) -> set[int]:
-    """Extract PIDs with active ('running') PipeWire audio input/output streams."""
+def _extract_audio_app_ids(props: dict[str, Any]) -> set[str]:
+    app_ids: set[str] = set()
+    for key in ("flatpak.id", "application.id"):
+        raw = props.get(key)
+        if isinstance(raw, str) and raw.strip():
+            app_ids.add(raw.strip().lower())
+    return app_ids
+
+
+def parse_pw_dump_active_audio_targets(raw_json: str) -> tuple[set[int], set[str]]:
+    """Extract active PipeWire audio stream host PIDs and app/Flatpak IDs.
+
+    Prefers kernel-verified ``pipewire.sec.pid`` over container ``application.process.id``,
+    coerces string ``client.id`` values, collects ``flatpak.id``/``application.id``, and
+    treats ``idle`` input or ``Communication`` streams (e.g. voice calls) as active.
+    """
     data = json.loads(raw_json)
     if not isinstance(data, list):
-        return set()
+        return set(), set()
 
-    client_pids: dict[int, int] = {}
+    client_sec_pids: dict[int, int] = {}
+    client_app_pids: dict[int, int] = {}
+    client_app_ids: dict[int, set[str]] = {}
     for obj in data:
         if not isinstance(obj, dict):
             continue
         if obj.get("type") != "PipeWire:Interface:Client":
             continue
-        client_id = obj.get("id")
+        client_id = _coerce_pid(obj.get("id"))
+        if client_id is None:
+            continue
         props = (obj.get("info") or {}).get("props") or {}
-        pid = _coerce_pid(props.get("application.process.id"))
-        if isinstance(client_id, int) and pid is not None:
-            client_pids[client_id] = pid
+        if not isinstance(props, dict):
+            continue
+        sec_pid = _coerce_pid(props.get("pipewire.sec.pid"))
+        app_pid = _coerce_pid(props.get("application.process.id"))
+        if sec_pid is not None:
+            client_sec_pids[client_id] = sec_pid
+        if app_pid is not None:
+            client_app_pids[client_id] = app_pid
+        c_apps = _extract_audio_app_ids(props)
+        if c_apps:
+            client_app_ids[client_id] = c_apps
 
     active_pids: set[int] = set()
+    active_app_ids: set[str] = set()
     for obj in data:
         if not isinstance(obj, dict):
             continue
         if obj.get("type") != "PipeWire:Interface:Node":
             continue
         info = obj.get("info") or {}
-        if str(info.get("state", "")).lower() != "running":
+        if not isinstance(info, dict):
             continue
         props = info.get("props") or {}
-        media_class = str(props.get("media.class", ""))
-        if not (
-            media_class.startswith("Stream/Output/Audio")
-            or media_class.startswith("Stream/Input/Audio")
-        ):
+        if not isinstance(props, dict):
             continue
-        pid = _coerce_pid(props.get("application.process.id"))
+        media_class = str(props.get("media.class", ""))
+        is_input = media_class.startswith("Stream/Input/Audio")
+        is_output = media_class.startswith("Stream/Output/Audio")
+        if not (is_input or is_output):
+            continue
+        state = str(info.get("state", "")).strip().lower()
+        media_role = str(props.get("media.role", "")).strip().lower()
+        is_active = state == "running" or (
+            state == "idle" and (is_input or media_role == "communication")
+        )
+        if not is_active:
+            continue
+
+        cid = _coerce_pid(props.get("client.id"))
+        pid = _coerce_pid(props.get("pipewire.sec.pid"))
+        if pid is None and cid is not None:
+            pid = client_sec_pids.get(cid)
         if pid is None:
-            cid = props.get("client.id")
-            if isinstance(cid, int):
-                pid = client_pids.get(cid)
+            pid = _coerce_pid(props.get("application.process.id"))
+        if pid is None and cid is not None:
+            pid = client_app_pids.get(cid)
         if pid is not None:
             active_pids.add(pid)
-    return active_pids
+
+        active_app_ids.update(_extract_audio_app_ids(props))
+        if cid is not None and cid in client_app_ids:
+            active_app_ids.update(client_app_ids[cid])
+
+    return active_pids, active_app_ids
 
 
-def parse_pactl_active_audio_pids(raw_json: str) -> set[int]:
-    """Extract PIDs with uncorked PulseAudio/PipeWire-Pulse sink-inputs or source-outputs."""
+def parse_pw_dump_active_audio_pids(raw_json: str) -> set[int]:
+    """Extract PIDs with active PipeWire audio input/output streams."""
+    pids, _app_ids = parse_pw_dump_active_audio_targets(raw_json)
+    return pids
+
+
+def parse_pactl_active_audio_targets(raw_json: str) -> tuple[set[int], set[str]]:
+    """Extract PIDs and app/Flatpak IDs with uncorked PulseAudio/PipeWire-Pulse streams."""
     data = json.loads(raw_json)
     if not isinstance(data, list):
-        return set()
+        return set(), set()
     active_pids: set[int] = set()
+    active_app_ids: set[str] = set()
     for item in data:
         if not isinstance(item, dict):
             continue
         if item.get("corked") is True:
             continue
         props = item.get("properties") or {}
-        pid = _coerce_pid(props.get("application.process.id"))
+        if not isinstance(props, dict):
+            continue
+        pid = _coerce_pid(props.get("pipewire.sec.pid")) or _coerce_pid(
+            props.get("application.process.id")
+        )
         if pid is not None:
             active_pids.add(pid)
-    return active_pids
+        active_app_ids.update(_extract_audio_app_ids(props))
+    return active_pids, active_app_ids
+
+
+def parse_pactl_active_audio_pids(raw_json: str) -> set[int]:
+    """Extract PIDs with uncorked PulseAudio/PipeWire-Pulse sink-inputs or source-outputs."""
+    pids, _app_ids = parse_pactl_active_audio_targets(raw_json)
+    return pids
 
 
 def extract_blocking_logind_inhibitors(
@@ -1952,18 +2014,24 @@ class LinuxPowerInspector:
 
 
 class PipeWireAudioInspector:
-    """Detects PIDs with active audio playback or capture via pw-dump (pactl fallback)."""
+    """Detects PIDs and app IDs with active audio playback/capture via pw-dump (pactl fallback)."""
 
-    def __init__(self, timeout_seconds: float = 2.0, cache_ttl: float = 2.0) -> None:
+    def __init__(
+        self,
+        timeout_seconds: float = 2.0,
+        cache_ttl: float = 2.0,
+        non_blocking: bool = False,
+    ) -> None:
         self.timeout_seconds = timeout_seconds
         self._cache_ttl = max(0.0, float(cache_ttl))
+        self._non_blocking = bool(non_blocking)
+        self._lock = threading.Lock()
+        self._refreshing: bool = False
         self._cache_ts: float = 0.0
         self._cached_pids: set[int] = set()
+        self._cached_app_ids: set[str] = set()
 
-    def get_active_audio_pids(self) -> set[int]:
-        now = time.monotonic()
-        if self._cache_ttl > 0.0 and self._cache_ts > 0.0 and (now - self._cache_ts) < self._cache_ttl:
-            return set(self._cached_pids)
+    def _query_audio_sync(self) -> tuple[set[int], set[str]]:
         try:
             proc = subprocess.run(
                 ["pw-dump"],
@@ -1972,14 +2040,12 @@ class PipeWireAudioInspector:
                 timeout=self.timeout_seconds,
                 check=True,
             )
-            pids = parse_pw_dump_active_audio_pids(proc.stdout)
-            self._cached_pids = set(pids)
-            self._cache_ts = now
-            return pids
+            return parse_pw_dump_active_audio_targets(proc.stdout)
         except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
-            LOGGER.debug("pw-dump failed (%s); falling back to pactl", exc)
+            LOGGER.warning("pw-dump failed (%s); falling back to pactl", exc)
 
-        pids = set()
+        pids: set[int] = set()
+        app_ids: set[str] = set()
         for subcmd in ("sink-inputs", "source-outputs"):
             try:
                 proc = subprocess.run(
@@ -1989,11 +2055,55 @@ class PipeWireAudioInspector:
                     timeout=self.timeout_seconds,
                     check=True,
                 )
-                pids.update(parse_pactl_active_audio_pids(proc.stdout))
+                p_pids, p_apps = parse_pactl_active_audio_targets(proc.stdout)
+                pids.update(p_pids)
+                app_ids.update(p_apps)
             except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
-                LOGGER.debug("pactl list %s failed: %s", subcmd, exc)
-        self._cached_pids = set(pids)
-        self._cache_ts = now
+                LOGGER.warning("pactl list %s failed: %s", subcmd, exc)
+        return pids, app_ids
+
+    def _bg_refresh(self) -> None:
+        try:
+            pids, app_ids = self._query_audio_sync()
+            end_ts = time.monotonic()
+            with self._lock:
+                self._cached_pids = set(pids)
+                self._cached_app_ids = set(app_ids)
+                self._cache_ts = end_ts
+        finally:
+            with self._lock:
+                self._refreshing = False
+
+    def get_active_audio_targets(self) -> tuple[set[int], set[str]]:
+        now = time.monotonic()
+        with self._lock:
+            if (
+                self._cache_ttl > 0.0
+                and self._cache_ts > 0.0
+                and (now - self._cache_ts) < self._cache_ttl
+            ):
+                return set(self._cached_pids), set(self._cached_app_ids)
+            if self._non_blocking:
+                snap = (set(self._cached_pids), set(self._cached_app_ids))
+                if not self._refreshing:
+                    self._refreshing = True
+                    threading.Thread(
+                        target=self._bg_refresh,
+                        name="freezer-audio-refresh",
+                        daemon=True,
+                    ).start()
+                return snap
+
+        pids, app_ids = self._query_audio_sync()
+        end_ts = time.monotonic()
+        with self._lock:
+            self._cached_pids = set(pids)
+            self._cached_app_ids = set(app_ids)
+            self._cache_ts = end_ts
+            return set(self._cached_pids), set(self._cached_app_ids)
+
+    def get_active_audio_pids(self) -> set[int]:
+        pids, _app_ids = self.get_active_audio_targets()
         return pids
 
 
@@ -3675,12 +3785,11 @@ class FreezerController:
     def _active_audio_units(self) -> set[str]:
         if not self.effective_config.skip_if_playing_audio:
             return set()
-        audio_units: set[str] = set()
-        for pid in self.audio_inspector.get_active_audio_pids():
-            unit = self.backend.get_unit_by_pid(pid)
-            if unit:
-                audio_units.add(unit)
-        return audio_units
+        if hasattr(self.audio_inspector, "get_active_audio_targets"):
+            pids, app_ids = self.audio_inspector.get_active_audio_targets()
+        else:
+            pids, app_ids = self.audio_inspector.get_active_audio_pids(), set()
+        return self._resolve_units_for_pids_and_classes(pids, app_ids)
 
     def _collect_inhibitor_context(self) -> tuple[dict[str, str], dict[str, str]]:
         if not self.effective_config.skip_if_inhibited:

@@ -171,7 +171,7 @@ class FreezerCTLDaemon:
 
         self.config = load_config(config_path)
         self.backend = GioSystemdBackend(self.bus)
-        self.audio = PipeWireAudioInspector()
+        self.audio = PipeWireAudioInspector(non_blocking=True)
         self.activity = LinuxActivityInspector(self.backend)
         self.inhibitors = DesktopInhibitorInspector(
             session_bus=self.bus, system_bus=self.system_bus

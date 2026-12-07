@@ -1433,5 +1433,188 @@ class TestPhase3IpcAndLaunchGuard(unittest.TestCase):
                 daemon._subscribe_systemd_launch_events()
             self.assertTrue(any("Subscribe" in line for line in cm.output))
 
+
+class TestPhase3AudioGuard(unittest.TestCase):
+    def test_pw_dump_uses_pipewire_sec_pid_flatpak_id_string_client_id_and_idle_voice(self) -> None:
+        import freezer_core
+
+        pw_json = json.dumps(
+            [
+                {
+                    "id": 99,
+                    "type": "PipeWire:Interface:Client",
+                    "info": {
+                        "props": {
+                            "pipewire.sec.pid": "5151",
+                            "application.process.id": "2",
+                            "flatpak.id": "com.spotify.Client",
+                        }
+                    },
+                },
+                {
+                    "id": 100,
+                    "type": "PipeWire:Interface:Node",
+                    "info": {
+                        "state": "idle",
+                        "props": {
+                            "media.class": "Stream/Input/Audio",
+                            "application.process.id": 2,
+                            "pipewire.sec.pid": 4242,
+                            "flatpak.id": "com.discordapp.Discord",
+                        },
+                    },
+                },
+                {
+                    "id": 101,
+                    "type": "PipeWire:Interface:Node",
+                    "info": {
+                        "state": "running",
+                        "props": {
+                            "media.class": "Stream/Output/Audio",
+                            "client.id": "99",
+                        },
+                    },
+                },
+                {
+                    "id": 102,
+                    "type": "PipeWire:Interface:Node",
+                    "info": {
+                        "state": "idle",
+                        "props": {
+                            "media.class": "Stream/Output/Audio",
+                            "media.role": "Communication",
+                            "application.id": "org.telegram.desktop",
+                        },
+                    },
+                },
+                {
+                    "id": 103,
+                    "type": "PipeWire:Interface:Node",
+                    "info": {
+                        "state": "idle",
+                        "props": {
+                            "media.class": "Stream/Output/Audio",
+                            "application.process.id": 9999,
+                        },
+                    },
+                },
+            ]
+        )
+        pids, app_ids = freezer_core.parse_pw_dump_active_audio_targets(pw_json)
+        self.assertIn(4242, pids)
+        self.assertIn(5151, pids)
+        self.assertNotIn(9999, pids)  # idle non-communication output stream is NOT active
+        self.assertIn("com.discordapp.discord", app_ids)
+        self.assertIn("com.spotify.client", app_ids)
+        self.assertIn("org.telegram.desktop", app_ids)
+
+        # Verify controller resolves Flatpak sibling units from both PIDs and app_ids
+        with tempfile.TemporaryDirectory() as tmp:
+            be = FakeSystemdBackend()
+            u_svc = "app-com.discordapp.Discord@aabbccdd11223344.service"
+            u_scope1 = "app-flatpak-com.discordapp.Discord-101.scope"
+            u_scope2 = "app-flatpak-com.discordapp.Discord-102.scope"
+            be.register_app(4242, u_svc)
+            be.register_app(101, u_scope1)
+            be.register_app(102, u_scope2)
+
+            class _TargetAudioInspector:
+                def get_active_audio_pids(self) -> set[int]:
+                    return {2}  # container PID alone would fail!
+
+                def get_active_audio_targets(self) -> tuple[set[int], set[str]]:
+                    return {2}, {"com.discordapp.discord"}
+
+            ctrl = FreezerController(
+                config=Config(
+                    allowlist=("discord",),
+                    trigger_mode="unfocused",
+                    debounce_seconds=0,
+                    skip_if_playing_audio=True,
+                    skip_if_busy=False,
+                    skip_if_inhibited=False,
+                    skip_tray_only_apps=False,
+                    dry_run=False,
+                ),
+                backend=be,
+                audio_inspector=_TargetAudioInspector(),
+                state_store=StateStore(Path(tmp) / "state"),
+                scheduler=FakeScheduler(),
+            )
+            audio_units = ctrl._active_audio_units()
+            self.assertIn(u_svc, audio_units)
+            self.assertIn(u_scope1, audio_units)
+            self.assertIn(u_scope2, audio_units)
+
+    def test_audio_inspector_timestamps_after_subprocess_logs_warning_and_non_blocking(self) -> None:
+        import threading
+        import time
+        from unittest import mock
+        from freezer_core import PipeWireAudioInspector
+
+        # 1. _cache_ts is recorded AFTER subprocess finishes, and failures log at WARNING
+        insp = PipeWireAudioInspector(cache_ttl=10.0, non_blocking=False)
+        end_times: list[float] = []
+
+        def slow_fail(*_args: Any, **_kwargs: Any) -> Any:
+            time.sleep(0.05)
+            end_times.append(time.monotonic())
+            raise OSError("pw-dump missing")
+
+        with (
+            mock.patch("freezer_core.subprocess.run", side_effect=slow_fail),
+            self.assertLogs("freezerctl", level="WARNING") as cm,
+        ):
+            pids, apps = insp.get_active_audio_targets()
+        self.assertEqual(pids, set())
+        self.assertEqual(apps, set())
+        self.assertGreaterEqual(insp._cache_ts, end_times[-1])
+        self.assertTrue(any("pw-dump" in line or "pactl" in line for line in cm.output))
+
+        # 2. non_blocking=True returns cached snapshot immediately without blocking caller
+        gate = threading.Event()
+        started = threading.Event()
+
+        def blocking_pw_dump(*_args: Any, **_kwargs: Any) -> Any:
+            started.set()
+            gate.wait(timeout=3.0)
+            return mock.Mock(
+                stdout=json.dumps(
+                    [
+                        {
+                            "id": 1,
+                            "type": "PipeWire:Interface:Node",
+                            "info": {
+                                "state": "running",
+                                "props": {
+                                    "media.class": "Stream/Output/Audio",
+                                    "pipewire.sec.pid": 7777,
+                                },
+                            },
+                        }
+                    ]
+                )
+            )
+
+        nb_insp = PipeWireAudioInspector(cache_ttl=0.01, non_blocking=True)
+        nb_insp._cached_pids = {1111}
+        nb_insp._cached_app_ids = {"discord"}
+        nb_insp._cache_ts = 0.001  # expired
+
+        with mock.patch("freezer_core.subprocess.run", side_effect=blocking_pw_dump):
+            t0 = time.monotonic()
+            snap_pids, snap_apps = nb_insp.get_active_audio_targets()
+            elapsed = time.monotonic() - t0
+            self.assertEqual(snap_pids, {1111})
+            self.assertEqual(snap_apps, {"discord"})
+            self.assertLess(elapsed, 0.2)
+            self.assertTrue(started.wait(timeout=1.0))
+            gate.set()
+            # Wait briefly for background refresh thread to store fresh result
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and 7777 not in nb_insp._cached_pids:
+                time.sleep(0.01)
+            self.assertIn(7777, nb_insp._cached_pids)
+
 if __name__ == "__main__":
     unittest.main()

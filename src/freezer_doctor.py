@@ -1100,19 +1100,48 @@ def run_doctor(
             )
         )
 
-    mon_ok, mon_detail = (probe_become_monitor or _default_probe_become_monitor)()
-    if mon_ok:
-        checks.append(DoctorCheck(cat_grd, "D-Bus wake monitor", "ok", mon_detail))
-    else:
-        checks.append(
-            DoctorCheck(
-                cat_grd,
-                "D-Bus wake monitor",
-                "warn",
-                f"BecomeMonitor unavailable ({mon_detail})",
-                "Instant wake on tray click / new app window relies on session D-Bus Monitoring.",
+    live_wm = (
+        daemon_status.get("wake_monitor")
+        if isinstance(daemon_status, dict) and isinstance(daemon_status.get("wake_monitor"), dict)
+        else None
+    )
+    if live_wm is not None:
+        if live_wm.get("active"):
+            reconn = int(live_wm.get("reconnects") or 0)
+            extra = f" ({reconn} reconnect(s))" if reconn > 0 else ""
+            checks.append(
+                DoctorCheck(
+                    cat_grd,
+                    "D-Bus wake monitor",
+                    "ok",
+                    f"Live daemon BecomeMonitor active{extra}",
+                )
             )
-        )
+        else:
+            err = str(live_wm.get("error") or "inactive")
+            checks.append(
+                DoctorCheck(
+                    cat_grd,
+                    "D-Bus wake monitor",
+                    "warn",
+                    f"Live daemon BecomeMonitor inactive ({err})",
+                    "Check 'journalctl --user -u freezerctl.service' for BecomeMonitor errors.",
+                )
+            )
+    else:
+        mon_ok, mon_detail = (probe_become_monitor or _default_probe_become_monitor)()
+        if mon_ok:
+            checks.append(DoctorCheck(cat_grd, "D-Bus wake monitor", "ok", mon_detail))
+        else:
+            checks.append(
+                DoctorCheck(
+                    cat_grd,
+                    "D-Bus wake monitor",
+                    "warn",
+                    f"BecomeMonitor unavailable ({mon_detail})",
+                    "Instant wake on tray click / new app window relies on session D-Bus Monitoring.",
+                )
+            )
 
     logind_ok, powerdevil_ok, inh_count = (probe_inhibitors or _default_probe_inhibitors)()
     if logind_ok or powerdevil_ok:

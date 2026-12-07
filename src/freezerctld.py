@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import logging
 import signal
@@ -175,7 +176,7 @@ class FreezerCTLDaemon:
         )
         self.power = LinuxPowerInspector(system_bus=self.system_bus)
         self.resources = LinuxResourceInspector(self.backend)
-        self.tray = LinuxTrayInspector(session_bus=self.bus)
+        self.tray = LinuxTrayInspector(session_bus=self.bus, non_blocking=True)
         self.ipc_sockets = LinuxIpcSocketInspector(self.backend)
         self.fuse_mounts = LinuxFuseMountInspector(self.backend)
         self.state_store = StateStore(state_path)
@@ -205,8 +206,18 @@ class FreezerCTLDaemon:
         self._ipc_poll_timer_id: int | None = None
         self._wake_bus: Gio.DBusConnection | None = None
         self._wake_filter_id: int | None = None
+        self._wake_monitor_active: bool = False
+        self._wake_monitor_error: str = ""
+        self._wake_monitor_reconnects: int = 0
+        self._wake_reconnect_timer_id: int | None = None
+        self._wake_backoff_seconds: int = 2
+        self._shutting_down: bool = False
         self._wake_lock = threading.Lock()
         self._pending_wake_keys: set[tuple[str, str, str, str]] = set()
+        self._priority_wake_keys: set[tuple[str, str, str, str]] = set()
+        self._wake_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="freezer-wake"
+        )
         self._init_instance_id()
 
     def _init_instance_id(self) -> None:
@@ -292,7 +303,7 @@ class FreezerCTLDaemon:
             "org.gtk.Application",
             "org.gtk.Actions",
             "org.kde.StatusNotifierItem",
-            "com.canonical.dbusmenu",
+            "org.freedesktop.StatusNotifierItem",
         }
     )
     _DBUS_DESKTOP_UI_IFACES: frozenset[str] = frozenset(
@@ -302,11 +313,17 @@ class FreezerCTLDaemon:
     )
     _DBUS_DESKTOP_UI_PATH_PREFIXES: tuple[str, ...] = (
         "/StatusNotifierItem",
+        "/StatusNotifierMenu",
         "/org/kde/StatusNotifierItem",
         "/org/ayatana/NotificationItem",
-        "/org/mpris/MediaPlayer2",
+        "/org/chromium/StatusNotifierItem",
+        "/org/chromium/DbusMenu",
+        "/com/canonical/dbusmenu",
         "/MenuBar",
         "/com/canonical/menu",
+    )
+    _DBUS_IPC_PATH_PREFIXES: tuple[str, ...] = (
+        "/org/mpris/MediaPlayer2",
     )
     _DBUS_LAUNCH_MEMBERS: frozenset[str] = frozenset(
         {
@@ -411,6 +428,15 @@ class FreezerCTLDaemon:
         return False
 
     @classmethod
+    def _is_ipc_property_dbus_call(cls, iface: str, path: str) -> bool:
+        if iface in ("org.freedesktop.DBus.Properties", "org.freedesktop.DBus.Introspectable"):
+            return any(
+                path == prefix or path.startswith(prefix + "/")
+                for prefix in cls._DBUS_IPC_PATH_PREFIXES
+            )
+        return False
+
+    @classmethod
     def _is_launch_activation_dbus_call(cls, iface: str, member: str) -> bool:
         if iface in cls._DBUS_LAUNCH_IFACES or iface.startswith("org.mozilla."):
             return True
@@ -418,11 +444,64 @@ class FreezerCTLDaemon:
             return True
         return False
 
-    def _handle_dbus_wake_call(
-        self, dest: str, iface: str, member: str, path: str = ""
+    @classmethod
+    def _build_wake_monitor_rules(cls) -> list[str]:
+        return [
+            # Always-on app launch / tray / menu / desktop UI interfaces (KDE, GTK, XDG, Chromium, Mozilla)
+            "type='method_call',interface='org.kde.StatusNotifierItem'",
+            "type='method_call',interface='org.freedesktop.StatusNotifierItem'",
+            "type='method_call',interface='com.canonical.dbusmenu'",
+            "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/StatusNotifierItem'",
+            "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/StatusNotifierMenu'",
+            "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/org/kde/StatusNotifierItem'",
+            "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/org/ayatana/NotificationItem'",
+            "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/org/chromium/StatusNotifierItem'",
+            "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/org/chromium/DbusMenu'",
+            "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/com/canonical/dbusmenu'",
+            "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/MenuBar'",
+            "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/com/canonical/menu'",
+            "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/org/mpris/MediaPlayer2'",
+            "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/StatusNotifierItem'",
+            "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/StatusNotifierMenu'",
+            "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/org/kde/StatusNotifierItem'",
+            "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/org/ayatana/NotificationItem'",
+            "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/org/chromium/StatusNotifierItem'",
+            "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/org/chromium/DbusMenu'",
+            "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/com/canonical/dbusmenu'",
+            "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/MenuBar'",
+            "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/com/canonical/menu'",
+            "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/org/mpris/MediaPlayer2'",
+            "type='method_call',interface='org.freedesktop.Application'",
+            "type='method_call',interface='org.kde.KDBusService'",
+            "type='method_call',interface='org.freedesktop.FileManager1'",
+            "type='method_call',interface='org.gtk.Application'",
+            "type='method_call',interface='org.gtk.Actions'",
+            # Catch custom single-instance & tray click calls
+            "type='method_call',member='OpenURL'",
+            "type='method_call',member='CommandLine'",
+            "type='method_call',member='Activate'",
+            "type='method_call',member='ActivateAction'",
+            "type='method_call',member='Open'",
+            "type='method_call',member='ContextMenu'",
+            "type='method_call',member='SecondaryActivate'",
+            # Background IPC services (respects ipc_guard_mode == 'wake')
+            "type='method_call',interface='org.freedesktop.Secret.Service'",
+            "type='method_call',interface='org.freedesktop.Secret.Collection'",
+            "type='method_call',interface='org.freedesktop.Secret.Item'",
+            "type='method_call',interface='org.mpris.MediaPlayer2'",
+            "type='method_call',interface='org.mpris.MediaPlayer2.Player'",
+        ]
+
+    def _wake_monitor_status(self) -> dict[str, Any]:
+        return {
+            "active": bool(getattr(self, "_wake_monitor_active", False)),
+            "error": str(getattr(self, "_wake_monitor_error", "")),
+            "reconnects": int(getattr(self, "_wake_monitor_reconnects", 0)),
+        }
+
+    def _apply_dbus_wake_on_main(
+        self, unit: str, iface: str, member: str, path: str = ""
     ) -> bool:
-        with self._wake_lock:
-            self._pending_wake_keys.discard((dest, iface, member, path))
         try:
             if self.controller.paused:
                 return False
@@ -434,9 +513,52 @@ class FreezerCTLDaemon:
                 and self.controller.effective_config.ipc_guard_mode != "wake"
             ):
                 return False
-            frozen_set = set(self.controller.frozen_units)
-            if not frozen_set:
-                return False
+            short_iface = iface.rsplit(".", 1)[-1] if iface else "DBus"
+            if is_desktop_ui and not is_launch:
+                reason = f"desktop:{short_iface}.{member}"
+                wake_as_launch = False
+            elif is_launch:
+                reason = f"dbus:{short_iface}.{member}"
+                wake_as_launch = True
+            else:
+                reason = f"{short_iface}.{member}"
+                wake_as_launch = False
+            self.controller.on_tray_or_dbus_wake(
+                unit,
+                reason,
+                is_launch=wake_as_launch,
+            )
+        except Exception:
+            LOGGER.debug("D-Bus wake dispatch failed for unit=%s", unit, exc_info=True)
+        return False  # GLib.SOURCE_REMOVE
+
+    def _resolve_dbus_wake_worker(
+        self,
+        dest: str,
+        iface: str,
+        member: str,
+        path: str = "",
+        is_priority: bool = False,
+    ) -> None:
+        key = (dest, iface, member, path)
+        try:
+            if self.controller.paused:
+                return
+            is_launch = self._is_launch_activation_dbus_call(iface, member)
+            is_desktop_ui = self._is_desktop_ui_dbus_call(iface, path)
+            if (
+                not is_launch
+                and not is_desktop_ui
+                and self.controller.effective_config.ipc_guard_mode != "wake"
+            ):
+                return
+            has_targets = bool(
+                self.controller.frozen_units
+                or self.controller.dry_run_frozen_units
+                or self.controller._pending_timers
+            )
+            if not has_targets:
+                return
             pid_res = self.bus.call_sync(
                 "org.freedesktop.DBus",
                 "/org/freedesktop/DBus",
@@ -450,18 +572,35 @@ class FreezerCTLDaemon:
             )
             pid = int(pid_res.unpack()[0])
             if pid <= 0:
-                return False
+                return
             unit = self.backend.get_unit_by_pid(pid)
-            if unit and unit in frozen_set:
-                short_iface = iface.rsplit(".", 1)[-1] if iface else "DBus"
-                if is_desktop_ui and not is_launch:
-                    self.controller.on_ipc_wake(unit, f"desktop:{short_iface}.{member}")
-                elif is_launch:
-                    self.controller.on_app_launch_wake(unit, f"dbus:{short_iface}.{member}")
-                else:
-                    self.controller.on_ipc_wake(unit, f"{short_iface}.{member}")
+            if unit:
+                GLib.idle_add(self._apply_dbus_wake_on_main, unit, iface, member, path)
         except Exception:
             LOGGER.debug("D-Bus wake lookup failed for dest=%s", dest, exc_info=True)
+        finally:
+            with self._wake_lock:
+                self._pending_wake_keys.discard(key)
+                prio = getattr(self, "_priority_wake_keys", None)
+                if prio is not None:
+                    prio.discard(key)
+
+    def _submit_dbus_wake_lookup(
+        self,
+        dest: str,
+        iface: str,
+        member: str,
+        path: str = "",
+        is_priority: bool = False,
+    ) -> concurrent.futures.Future[None]:
+        return self._wake_executor.submit(
+            self._resolve_dbus_wake_worker, dest, iface, member, path, is_priority
+        )
+
+    def _handle_dbus_wake_call(
+        self, dest: str, iface: str, member: str, path: str = ""
+    ) -> bool:
+        self._resolve_dbus_wake_worker(dest, iface, member, path, is_priority=False)
         return False  # GLib.SOURCE_REMOVE
 
     def _on_wake_dbus_message(
@@ -478,17 +617,76 @@ class FreezerCTLDaemon:
             path = raw_path if isinstance(raw_path, str) else ""
             if not dest or dest in ("org.freedesktop.DBus", DBUS_NAME):
                 return None
-            if iface.startswith("org.freedesktop.DBus") and not self._is_desktop_ui_dbus_call(iface, path):
+            is_desktop_ui = self._is_desktop_ui_dbus_call(iface, path)
+            is_ipc_prop = self._is_ipc_property_dbus_call(iface, path)
+            if iface.startswith("org.freedesktop.DBus") and not is_desktop_ui and not is_ipc_prop:
                 return None
+            is_priority = is_desktop_ui or self._is_launch_activation_dbus_call(iface, member)
             key = (dest, iface, member, path)
+            prio = getattr(self, "_priority_wake_keys", None)
             with self._wake_lock:
-                if len(self._pending_wake_keys) >= 64 or key in self._pending_wake_keys:
+                if key in self._pending_wake_keys:
                     return None
+                if len(self._pending_wake_keys) >= 64:
+                    if is_priority and prio is not None:
+                        evict = next((k for k in self._pending_wake_keys if k not in prio), None)
+                        if evict is None:
+                            return None
+                        self._pending_wake_keys.discard(evict)
+                    else:
+                        return None
                 self._pending_wake_keys.add(key)
-            GLib.idle_add(self._handle_dbus_wake_call, dest, iface, member, path)
+                if is_priority and prio is not None:
+                    prio.add(key)
+            executor = getattr(self, "_wake_executor", None)
+            if executor is not None:
+                try:
+                    self._submit_dbus_wake_lookup(dest, iface, member, path, is_priority)
+                except Exception:
+                    with self._wake_lock:
+                        self._pending_wake_keys.discard(key)
+                        if prio is not None:
+                            prio.discard(key)
+            else:
+                GLib.idle_add(self._handle_dbus_wake_call, dest, iface, member, path)
         return None  # Drop on monitor connection (never reply)
 
+    def _schedule_wake_reconnect(self) -> None:
+        if getattr(self, "_shutting_down", False):
+            return
+        if getattr(self, "_wake_reconnect_timer_id", None) is not None:
+            return
+        delay = max(2, min(60, int(getattr(self, "_wake_backoff_seconds", 2))))
+        self._wake_backoff_seconds = min(60, delay * 2)
+
+        def _retry() -> bool:
+            self._wake_reconnect_timer_id = None
+            if not getattr(self, "_shutting_down", False):
+                self._wake_monitor_reconnects = int(getattr(self, "_wake_monitor_reconnects", 0)) + 1
+                self._start_dbus_wake_monitor()
+            return False
+
+        self._wake_reconnect_timer_id = int(GLib.timeout_add_seconds(delay, _retry))
+
+    def _on_wake_bus_closed(
+        self, _connection: Any, remote_peer_vanished: bool, error: Any
+    ) -> None:
+        self._wake_bus = None
+        self._wake_filter_id = None
+        self._wake_monitor_active = False
+        detail = str(error) if error else ("peer vanished" if remote_peer_vanished else "closed")
+        self._wake_monitor_error = detail
+        if getattr(self, "_shutting_down", False):
+            return
+        LOGGER.warning(
+            "Passive D-Bus BecomeMonitor wake monitor disconnected (%s); scheduling reconnect",
+            detail,
+        )
+        self._schedule_wake_reconnect()
+
     def _start_dbus_wake_monitor(self) -> None:
+        conn: Any = None
+        filter_id: int | None = None
         try:
             addr = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)
             conn = Gio.DBusConnection.new_for_address_sync(
@@ -499,36 +697,11 @@ class FreezerCTLDaemon:
                 None,
             )
             conn.set_exit_on_close(False)
-            rules = [
-                # Always-on app launch / tray / menu / desktop UI interfaces (KDE, GTK, XDG, Mozilla)
-                "type='method_call',interface='org.kde.StatusNotifierItem'",
-                "type='method_call',interface='com.canonical.dbusmenu'",
-                "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/StatusNotifierItem'",
-                "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/org/kde/StatusNotifierItem'",
-                "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/org/ayatana/NotificationItem'",
-                "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/org/mpris/MediaPlayer2'",
-                "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/StatusNotifierItem'",
-                "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/org/kde/StatusNotifierItem'",
-                "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/org/ayatana/NotificationItem'",
-                "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/org/mpris/MediaPlayer2'",
-                "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/MenuBar'",
-                "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/com/canonical/menu'",
-                "type='method_call',interface='org.freedesktop.Application'",
-                "type='method_call',interface='org.kde.KDBusService'",
-                "type='method_call',interface='org.freedesktop.FileManager1'",
-                "type='method_call',interface='org.gtk.Application'",
-                "type='method_call',interface='org.gtk.Actions'",
-                # Catch custom single-instance remote-open calls (e.g. org.mozilla.firefox.OpenURL)
-                "type='method_call',member='OpenURL'",
-                "type='method_call',member='CommandLine'",
-                "type='method_call',member='Activate'",
-                "type='method_call',member='ActivateAction'",
-                "type='method_call',member='Open'",
-                # Background IPC services (respects ipc_guard_mode == 'wake')
-                "type='method_call',interface='org.freedesktop.secrets'",
-                "type='method_call',interface='org.mpris.MediaPlayer2'",
-                "type='method_call',interface='org.mpris.MediaPlayer2.Player'",
-            ]
+            # CRITICAL: register filter and closed handler BEFORE BecomeMonitor()
+            # so incoming monitored messages are immediately dropped and never replied to.
+            filter_id = int(conn.add_filter(self._on_wake_dbus_message))
+            conn.connect("closed", self._on_wake_bus_closed)
+            rules = self._build_wake_monitor_rules()
             conn.call_sync(
                 "org.freedesktop.DBus",
                 "/org/freedesktop/DBus",
@@ -540,12 +713,26 @@ class FreezerCTLDaemon:
                 1500,
                 None,
             )
-            self._wake_filter_id = int(conn.add_filter(self._on_wake_dbus_message))
+            self._wake_filter_id = filter_id
             self._wake_bus = conn
-            LOGGER.debug("Started passive D-Bus launch & wake-on-call monitor")
+            self._wake_monitor_active = True
+            self._wake_monitor_error = ""
+            self._wake_backoff_seconds = 2
+            LOGGER.info("Started passive D-Bus launch & wake-on-call monitor (%d rules)", len(rules))
         except Exception as exc:
-            LOGGER.debug("Passive D-Bus wake monitor unavailable: %s", exc)
+            self._wake_monitor_active = False
+            self._wake_monitor_error = str(exc)
             self._wake_bus = None
+            self._wake_filter_id = None
+            if conn is not None:
+                try:
+                    if filter_id is not None:
+                        conn.remove_filter(filter_id)
+                    conn.close_sync(None)
+                except Exception:
+                    pass
+            LOGGER.warning("Passive D-Bus BecomeMonitor wake monitor unavailable: %s", exc)
+            self._schedule_wake_reconnect()
 
     def _on_method_call(
         self,
@@ -611,7 +798,9 @@ class FreezerCTLDaemon:
                 self.controller.set_extra_allowlist(str(csv_list))
                 invocation.return_value(None)
             elif method_name == "GetStatus":
-                payload = json.dumps(self.controller.get_status())
+                status = self.controller.get_status()
+                status["wake_monitor"] = self._wake_monitor_status()
+                payload = json.dumps(status)
                 invocation.return_value(GLib.Variant("(s)", (payload,)))
             elif method_name == "ResetMonitorStats":
                 ok = self.controller.reset_monitor_stats()
@@ -720,6 +909,13 @@ class FreezerCTLDaemon:
             except Exception:
                 pass
             self._systemd_subscribed = False
+        self._shutting_down = True
+        if self._wake_reconnect_timer_id is not None:
+            try:
+                GLib.source_remove(self._wake_reconnect_timer_id)
+            except Exception:
+                pass
+            self._wake_reconnect_timer_id = None
         if self._wake_bus is not None:
             try:
                 if self._wake_filter_id is not None:
@@ -729,6 +925,11 @@ class FreezerCTLDaemon:
                 pass
             self._wake_bus = None
             self._wake_filter_id = None
+        self._wake_monitor_active = False
+        try:
+            self._wake_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
         if self._upower_sub_id is not None and self.system_bus is not None:
             try:
                 self.system_bus.signal_unsubscribe(self._upower_sub_id)

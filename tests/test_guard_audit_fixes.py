@@ -827,5 +827,251 @@ class TestPhase1CTrayCore(unittest.TestCase):
             self.assertIn(u_scope, woken_x)
             self.assertNotIn(u_scope, ctrl.frozen_units)
 
+
+class TestPhase1CDBusWakeAndDoctor(unittest.TestCase):
+    def test_start_dbus_wake_monitor_registers_filter_before_become_monitor_and_attaches_closed(
+        self,
+    ) -> None:
+        from unittest import mock
+        import freezerctld
+
+        order: list[str] = []
+        connected_signals: list[str] = []
+        captured_rules: list[str] = []
+
+        class _FakeConn:
+            def set_exit_on_close(self, _v: bool) -> None:
+                pass
+
+            def add_filter(self, _fn: Any) -> int:
+                order.append("add_filter")
+                return 7
+
+            def connect(self, sig: str, _fn: Any) -> int:
+                connected_signals.append(sig)
+                order.append(f"connect:{sig}")
+                return 8
+
+            def call_sync(
+                self, _bus: str, _path: str, _iface: str, method: str, params: Any, *_rest: Any
+            ) -> Any:
+                order.append(f"call_sync:{method}")
+                if method == "BecomeMonitor":
+                    captured_rules.extend(params.unpack()[0])
+                return None
+
+            def remove_filter(self, _fid: int) -> None:
+                pass
+
+            def close_sync(self, _c: Any) -> None:
+                pass
+
+        daemon = object.__new__(freezerctld.FreezerCTLDaemon)
+        daemon._wake_bus = None
+        daemon._wake_filter_id = None
+        daemon._wake_lock = __import__("threading").Lock()
+        daemon._pending_wake_keys = set()
+        daemon._wake_monitor_active = False
+        daemon._wake_monitor_error = ""
+        daemon._wake_monitor_reconnects = 0
+        daemon._wake_reconnect_timer_id = None
+        daemon._wake_backoff_seconds = 2
+        daemon._shutting_down = False
+
+        with (
+            mock.patch.object(freezerctld.Gio, "dbus_address_get_for_bus_sync", return_value="unix:path=/tmp/fake"),
+            mock.patch.object(freezerctld.Gio.DBusConnection, "new_for_address_sync", return_value=_FakeConn()),
+        ):
+            daemon._start_dbus_wake_monitor()
+
+        self.assertIn("add_filter", order)
+        self.assertIn("call_sync:BecomeMonitor", order)
+        self.assertLess(order.index("add_filter"), order.index("call_sync:BecomeMonitor"))
+        self.assertIn("closed", connected_signals)
+        self.assertTrue(daemon._wake_monitor_active)
+
+    def test_wake_bus_closed_schedules_backoff_reconnect_and_logs_warning(self) -> None:
+        from unittest import mock
+        import freezerctld
+
+        daemon = object.__new__(freezerctld.FreezerCTLDaemon)
+        daemon._wake_bus = object()  # type: ignore[assignment]
+        daemon._wake_filter_id = 1
+        daemon._wake_monitor_active = True
+        daemon._wake_monitor_error = ""
+        daemon._wake_monitor_reconnects = 0
+        daemon._wake_reconnect_timer_id = None
+        daemon._wake_backoff_seconds = 2
+        daemon._shutting_down = False
+
+        with (
+            mock.patch.object(freezerctld.GLib, "timeout_add_seconds", return_value=42) as m_to,
+            self.assertLogs("freezerctl", level="WARNING") as cm,
+        ):
+            daemon._on_wake_bus_closed(daemon._wake_bus, True, RuntimeError("broker dropped monitor"))
+
+        self.assertFalse(daemon._wake_monitor_active)
+        self.assertEqual(daemon._wake_reconnect_timer_id, 42)
+        self.assertGreaterEqual(m_to.call_count, 1)
+        self.assertTrue(any("BecomeMonitor" in line or "wake monitor" in line.lower() for line in cm.output))
+
+    def test_become_monitor_rules_cover_chromium_sni_contextmenu_secrets_and_mpris_off(self) -> None:
+        import freezerctld
+
+        rules = freezerctld.FreezerCTLDaemon._build_wake_monitor_rules()
+        rules_joined = "\n".join(rules)
+        for expected in (
+            "interface='org.freedesktop.StatusNotifierItem'",
+            "member='ContextMenu'",
+            "member='SecondaryActivate'",
+            "path_namespace='/org/chromium/StatusNotifierItem'",
+            "path_namespace='/org/chromium/DbusMenu'",
+            "path_namespace='/com/canonical/dbusmenu'",
+            "path_namespace='/StatusNotifierMenu'",
+            "interface='org.freedesktop.DBus.Properties',path_namespace='/MenuBar'",
+            "interface='org.freedesktop.DBus.Properties',path_namespace='/com/canonical/menu'",
+            "interface='org.freedesktop.Secret.Service'",
+            "interface='org.freedesktop.Secret.Collection'",
+            "interface='org.freedesktop.Secret.Item'",
+        ):
+            self.assertIn(expected, rules_joined)
+        self.assertNotIn("interface='org.freedesktop.secrets'", rules_joined)
+
+        # MPRIS Properties must NOT be treated as always-on desktop UI when ipc_guard_mode == "off"
+        self.assertFalse(
+            freezerctld.FreezerCTLDaemon._is_desktop_ui_dbus_call(
+                "org.freedesktop.DBus.Properties", "/org/mpris/MediaPlayer2"
+            )
+        )
+        # com.canonical.dbusmenu should not be duplicated across both _DBUS_LAUNCH_IFACES and _DBUS_DESKTOP_UI_IFACES
+        self.assertFalse(
+            "com.canonical.dbusmenu" in freezerctld.FreezerCTLDaemon._DBUS_LAUNCH_IFACES
+            and "com.canonical.dbusmenu" in freezerctld.FreezerCTLDaemon._DBUS_DESKTOP_UI_IFACES
+        )
+
+    def test_handle_dbus_wake_resolves_flatpak_and_xembed_and_pending_timer(self) -> None:
+        from unittest import mock
+        import threading
+        import freezerctld
+
+        with tempfile.TemporaryDirectory() as tmp:
+            be = FakeSystemdBackend()
+            u_svc = "app-com.discordapp.Discord@aabbccdd11223344.service"
+            u_scope = "app-flatpak-com.discordapp.Discord-101.scope"
+            be.register_app(50, u_svc)
+            be.register_app(101, u_scope)
+            be.register_app(77, "plasma-xembedsniproxy.service", running_scope=False)
+            sched = FakeScheduler()
+            ctrl = FreezerController(
+                config=Config(
+                    allowlist=("discord",),
+                    trigger_mode="unfocused",
+                    debounce_seconds=10,
+                    skip_if_playing_audio=False,
+                    skip_if_busy=False,
+                    skip_if_inhibited=False,
+                    skip_tray_only_apps=False,
+                    dry_run=False,
+                ),
+                backend=be,
+                audio_inspector=FakeAudioInspector(),
+                state_store=StateStore(Path(tmp) / "state"),
+                scheduler=sched,
+            )
+
+            lookup_threads: list[int] = []
+
+            class _FakeBus:
+                def call_sync(self, _n: str, _p: str, _i: str, _m: str, params: Any, *_r: Any) -> Any:
+                    lookup_threads.append(threading.get_ident())
+                    dest = params.unpack()[0]
+                    return _FakeVariant((50 if dest == ":1.50" else 77,))
+
+            daemon = object.__new__(freezerctld.FreezerCTLDaemon)
+            daemon.controller = ctrl
+            daemon.backend = be  # type: ignore[assignment]
+            daemon.bus = _FakeBus()  # type: ignore[assignment]
+            daemon._wake_lock = threading.Lock()
+            daemon._pending_wake_keys = set()
+            daemon._priority_wake_keys = set()
+            daemon._wake_executor = __import__("concurrent.futures").futures.ThreadPoolExecutor(
+                max_workers=2
+            )
+
+            # 1. Pending timer (not frozen yet) canceled via off-main-thread lookup
+            be.register_app(200, "app-kitty-200.scope")
+            ctrl.on_focus_changed(200, "kitty", False)
+            self.assertIn(u_scope, ctrl._pending_timers)
+
+            idle_callbacks: list[tuple[Any, tuple[Any, ...]]] = []
+
+            def fake_idle_add(fn: Any, *args: Any) -> int:
+                idle_callbacks.append((fn, args))
+                return 1
+
+            main_tid = threading.get_ident()
+            try:
+                with mock.patch.object(freezerctld.GLib, "idle_add", side_effect=fake_idle_add):
+                    fut = daemon._submit_dbus_wake_lookup(
+                        ":1.50", "org.kde.StatusNotifierItem", "Activate", "/StatusNotifierItem", False
+                    )
+                    fut.result(timeout=5)
+                self.assertTrue(lookup_threads)
+                self.assertNotEqual(lookup_threads[0], main_tid)
+                for fn, args in idle_callbacks:
+                    fn(*args)
+                self.assertNotIn(u_scope, ctrl._pending_timers)
+
+                # 2. Frozen Flatpak scope woken via xembedsniproxy click
+                idle_callbacks.clear()
+                ctrl.frozen_units.add(u_scope)
+                be.freezer_state[u_scope] = "frozen"
+                with mock.patch.object(freezerctld.GLib, "idle_add", side_effect=fake_idle_add):
+                    fut2 = daemon._submit_dbus_wake_lookup(
+                        ":1.77", "org.kde.StatusNotifierItem", "Activate", "/StatusNotifierItem", False
+                    )
+                    fut2.result(timeout=5)
+                for fn, args in idle_callbacks:
+                    fn(*args)
+                self.assertNotIn(u_scope, ctrl.frozen_units)
+            finally:
+                daemon._wake_executor.shutdown(wait=True)
+
+    def test_doctor_reports_warn_when_live_daemon_wake_monitor_is_inactive(self) -> None:
+        from freezer_doctor import run_doctor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text('allowlist = ["discord"]\n', encoding="utf-8")
+            report = run_doctor(
+                cfg_path=cfg_path,
+                state_file=Path(tmp) / "state",
+                kwinrc_path=Path(tmp) / "kwinrc",
+                probe_tty=False,
+                env={"XDG_SESSION_TYPE": "wayland", "KDE_SESSION_VERSION": "6", "PATH": "/usr/bin"},
+                fetch_daemon_status=lambda: {
+                    "paused": False,
+                    "dry_run": False,
+                    "focused": {"pid": 100, "class": "kitty", "unit": "app-kitty-100.scope"},
+                    "frozen_units": [],
+                    "dry_run_frozen_units": [],
+                    "postponed_units": {},
+                    "wake_monitor": {"active": False, "error": "disconnected", "reconnects": 2},
+                },
+                systemd_backend=FakeSystemdBackend(),
+                find_frozen_units=lambda: [],
+                probe_gi=lambda: (True, "ok"),
+                probe_pillow=lambda: (True, "ok"),
+                probe_tray=lambda: (True, 2, "2 tray item(s)"),
+                probe_netlink=lambda: {},
+                probe_become_monitor=lambda: (True, "BecomeMonitor supported on session bus"),
+                probe_inhibitors=lambda: (True, True, 0),
+                run_cmd=lambda _cmd: (0, "active", ""),
+            )
+            mon_checks = [c for c in report.checks if c.name == "D-Bus wake monitor"]
+            self.assertEqual(len(mon_checks), 1)
+            self.assertEqual(mon_checks[0].status, "warn")
+            self.assertIn("disconnected", mon_checks[0].detail)
+
 if __name__ == "__main__":
     unittest.main()

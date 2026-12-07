@@ -1,0 +1,16 @@
+[Unit]
+Description=FreezerCTL Background Daemon
+Documentation=https://freedesktop.org/wiki/Software/systemd/ControlGroupInterface/
+PartOf=graphical-session.target
+After=graphical-session.target plasma-kwin_wayland.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/lib/freezerctl/freezerctld.py
+ExecStopPost=%h/.local/bin/freezerctl thaw-all
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=graphical-session.target

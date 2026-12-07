@@ -1,0 +1,828 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""FreezerCTL user session D-Bus daemon (org.local.FreezerCTL)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import signal
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Callable
+
+# Allow importing freezer_core from the same directory regardless of CWD.
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix
+
+    _UNIX_SIGNAL_ADD = GLibUnix.signal_add
+except (ImportError, ValueError, AttributeError):
+    _UNIX_SIGNAL_ADD = GLib.unix_signal_add
+
+from freezer_core import (
+    DBUS_IFACE,
+    DBUS_NAME,
+    DBUS_PATH,
+    DBUS_PROPERTIES_IFACE,
+    STATUS_NOTIFIER_WATCHER_IFACE,
+    STATUS_NOTIFIER_WATCHER_NAME,
+    STATUS_NOTIFIER_WATCHER_PATH,
+    UPOWER_DBUS_NAME,
+    UPOWER_DBUS_PATH,
+    DesktopInhibitorInspector,
+    FreezerController,
+    GioSystemdBackend,
+    LinuxActivityInspector,
+    LinuxFuseMountInspector,
+    LinuxIpcSocketInspector,
+    LinuxPowerInspector,
+    LinuxResourceInspector,
+    LinuxTrayInspector,
+    PipeWireAudioInspector,
+    StateStore,
+    default_config_path,
+    default_kwinrc_path,
+    default_state_path,
+    load_config,
+    load_kwin_extra_allowlist,
+)
+from freezer_doctor import find_frozen_systemd_app_units
+
+LOGGER = logging.getLogger("freezerctl")
+
+INTROSPECTION_XML = f"""
+<node>
+  <interface name="{DBUS_IFACE}">
+    <method name="OnFocusChanged">
+      <arg type="i" name="pid" direction="in"/>
+      <arg type="s" name="resource_class" direction="in"/>
+      <arg type="b" name="is_fullscreen" direction="in"/>
+    </method>
+    <method name="OnWindowTracked">
+      <arg type="i" name="pid" direction="in"/>
+      <arg type="s" name="resource_class" direction="in"/>
+    </method>
+    <method name="OnWindowClosed">
+      <arg type="i" name="pid" direction="in"/>
+    </method>
+    <method name="OnWindowUnresponsive">
+      <arg type="i" name="pid" direction="in"/>
+    </method>
+    <method name="OnWindowWake">
+      <arg type="i" name="pid" direction="in"/>
+      <arg type="s" name="reason" direction="in"/>
+    </method>
+    <method name="OnVisibleWindowsChanged">
+      <arg type="s" name="pids_json" direction="in"/>
+    </method>
+    <method name="OnMonitorStateChanged">
+      <arg type="s" name="other_monitor_full_pids_json" direction="in"/>
+      <arg type="s" name="fullscreen_classes_json" direction="in"/>
+    </method>
+    <method name="SetExtraAllowlist">
+      <arg type="s" name="csv_list" direction="in"/>
+    </method>
+    <method name="GetStatus">
+      <arg type="s" name="status_json" direction="out"/>
+    </method>
+    <method name="ResetMonitorStats">
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="FreezeNow">
+      <arg type="s" name="result_json" direction="out"/>
+    </method>
+    <method name="ThawUnit">
+      <arg type="s" name="unit_name" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+    <method name="ThawAll">
+      <arg type="as" name="thawed_units" direction="out"/>
+    </method>
+    <method name="TogglePaused">
+      <arg type="b" name="is_paused" direction="out"/>
+    </method>
+    <method name="ReloadConfig">
+      <arg type="b" name="ok" direction="out"/>
+    </method>
+  </interface>
+</node>
+"""
+
+
+class GLibTimerScheduler:
+    """One-shot timer scheduler backed by GLib.timeout_add_seconds."""
+
+    def schedule(self, delay_seconds: int, callback: Callable[[], None]) -> int:
+        def _wrapper() -> bool:
+            try:
+                callback()
+            except Exception:
+                LOGGER.exception("Unhandled error in scheduled freeze callback")
+            return False  # GLib.SOURCE_REMOVE (one-shot)
+
+        if delay_seconds <= 0:
+            return int(GLib.idle_add(_wrapper))
+        return int(GLib.timeout_add_seconds(delay_seconds, _wrapper))
+
+    def cancel(self, handle: int) -> None:
+        try:
+            GLib.source_remove(handle)
+        except Exception:
+            pass
+
+
+class FreezerCTLDaemon:
+    def __init__(self, config_path: Path, state_path: Path, kwinrc_path: Path) -> None:
+        self.config_path = config_path
+        self.state_path = state_path
+        self.kwinrc_path = kwinrc_path
+        self.loop = GLib.MainLoop()
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.bus.set_exit_on_close(False)
+        self.bus.connect("closed", self._on_session_bus_closed)
+        try:
+            self.system_bus: Gio.DBusConnection | None = Gio.bus_get_sync(
+                Gio.BusType.SYSTEM, None
+            )
+            self.system_bus.set_exit_on_close(False)
+        except Exception:
+            self.system_bus = None
+
+        self.config = load_config(config_path)
+        self.backend = GioSystemdBackend(self.bus)
+        self.audio = PipeWireAudioInspector()
+        self.activity = LinuxActivityInspector(self.backend)
+        self.inhibitors = DesktopInhibitorInspector(
+            session_bus=self.bus, system_bus=self.system_bus
+        )
+        self.power = LinuxPowerInspector(system_bus=self.system_bus)
+        self.resources = LinuxResourceInspector(self.backend)
+        self.tray = LinuxTrayInspector(session_bus=self.bus)
+        self.ipc_sockets = LinuxIpcSocketInspector(self.backend)
+        self.fuse_mounts = LinuxFuseMountInspector(self.backend)
+        self.state_store = StateStore(state_path)
+        self.scheduler = GLibTimerScheduler()
+        self.controller = FreezerController(
+            config=self.config,
+            backend=self.backend,
+            audio_inspector=self.audio,
+            state_store=self.state_store,
+            scheduler=self.scheduler,
+            extra_allowlist=load_kwin_extra_allowlist(kwinrc_path),
+            activity_inspector=self.activity,
+            inhibitor_inspector=self.inhibitors,
+            power_inspector=self.power,
+            resource_inspector=self.resources,
+            tray_inspector=self.tray,
+            ipc_inspector=self.ipc_sockets,
+            fuse_inspector=self.fuse_mounts,
+        )
+        self._reg_id: int | None = None
+        self._owner_id: int | None = None
+        self._upower_sub_id: int | None = None
+        self._tray_sub_ids: list[int] = []
+        self._systemd_launch_sub_ids: list[int] = []
+        self._systemd_subscribed: bool = False
+        self._monitor_timer_id: int | None = None
+        self._ipc_poll_timer_id: int | None = None
+        self._wake_bus: Gio.DBusConnection | None = None
+        self._wake_filter_id: int | None = None
+        self._wake_lock = threading.Lock()
+        self._pending_wake_keys: set[tuple[str, str, str, str]] = set()
+
+    def _on_session_bus_closed(self, *_args: Any) -> None:
+        LOGGER.warning("Session D-Bus connection closed; shutting down gracefully")
+        self.loop.quit()
+
+    def _on_upower_properties_changed(
+        self,
+        _connection: Gio.DBusConnection,
+        _sender: str,
+        _object_path: str,
+        _interface_name: str,
+        _signal_name: str,
+        parameters: GLib.Variant,
+        *_extra: Any,
+    ) -> None:
+        try:
+            _iface, changed, _invalidated = parameters.unpack()
+            if isinstance(changed, dict) and "OnBattery" in changed:
+                self.controller.on_power_state_changed()
+        except Exception:
+            LOGGER.debug("Ignoring malformed UPower PropertiesChanged payload", exc_info=True)
+
+    def _subscribe_power_events(self) -> None:
+        if self.system_bus is None:
+            return
+        try:
+            self._upower_sub_id = self.system_bus.signal_subscribe(
+                UPOWER_DBUS_NAME,
+                DBUS_PROPERTIES_IFACE,
+                "PropertiesChanged",
+                UPOWER_DBUS_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_upower_properties_changed,
+            )
+            LOGGER.debug("Subscribed to UPower AC/Battery change signals")
+        except Exception as exc:
+            LOGGER.debug("Could not subscribe to UPower signals: %s", exc)
+
+    def _on_monitor_tick(self) -> bool:
+        try:
+            if self.controller.effective_config.monitor_stats:
+                self.controller.sample_resources()
+        except Exception:
+            LOGGER.debug("Resource monitor sampling error", exc_info=True)
+        return True  # keep periodic timer alive (fast no-op when monitor_stats=False)
+
+    def _on_tray_signal(self, *_args: Any) -> None:
+        self.tray.invalidate()
+
+    def _subscribe_tray_events(self) -> None:
+        for sig_name in ("StatusNotifierItemRegistered", "StatusNotifierItemUnregistered"):
+            try:
+                sub_id = self.bus.signal_subscribe(
+                    STATUS_NOTIFIER_WATCHER_NAME,
+                    STATUS_NOTIFIER_WATCHER_IFACE,
+                    sig_name,
+                    STATUS_NOTIFIER_WATCHER_PATH,
+                    None,
+                    Gio.DBusSignalFlags.NONE,
+                    self._on_tray_signal,
+                )
+                self._tray_sub_ids.append(int(sub_id))
+            except Exception as exc:
+                LOGGER.debug("Could not subscribe to %s: %s", sig_name, exc)
+
+    def _on_ipc_poll_tick(self) -> bool:
+        try:
+            self.controller.poll_frozen_ipc()
+        except Exception:
+            LOGGER.debug("IPC socket wake poll error", exc_info=True)
+        return True
+
+    _DBUS_LAUNCH_IFACES: frozenset[str] = frozenset(
+        {
+            "org.freedesktop.Application",
+            "org.kde.KDBusService",
+            "org.freedesktop.FileManager1",
+            "org.gtk.Application",
+            "org.gtk.Actions",
+            "org.kde.StatusNotifierItem",
+            "com.canonical.dbusmenu",
+        }
+    )
+    _DBUS_DESKTOP_UI_IFACES: frozenset[str] = frozenset(
+        {
+            "com.canonical.dbusmenu",
+        }
+    )
+    _DBUS_DESKTOP_UI_PATH_PREFIXES: tuple[str, ...] = (
+        "/StatusNotifierItem",
+        "/org/kde/StatusNotifierItem",
+        "/org/ayatana/NotificationItem",
+        "/org/mpris/MediaPlayer2",
+        "/MenuBar",
+        "/com/canonical/menu",
+    )
+    _DBUS_LAUNCH_MEMBERS: frozenset[str] = frozenset(
+        {
+            "Activate",
+            "ActivateAction",
+            "Open",
+            "OpenURL",
+            "CommandLine",
+            "ShowFolders",
+            "ShowItems",
+            "ShowItemProperties",
+            "ContextMenu",
+            "SecondaryActivate",
+        }
+    )
+    _IGNORED_LAUNCH_UNIT_PREFIXES: tuple[str, ...] = (
+        "freezerctl",
+        "dbus",
+        "systemd-",
+        "gvfs-",
+        "pipewire",
+        "wireplumber",
+        "xdg-",
+        "at-spi",
+        "plasma-",
+    )
+
+    def _on_systemd_unit_or_job_new(
+        self,
+        _connection: Gio.DBusConnection,
+        _sender: str,
+        _object_path: str,
+        _interface_name: str,
+        signal_name: str,
+        parameters: GLib.Variant,
+        *_extra: Any,
+    ) -> None:
+        try:
+            if self.controller.paused:
+                return
+            if not (self.controller.frozen_units or self.controller.dry_run_frozen_units):
+                return
+            unpacked = parameters.unpack()
+            if signal_name == "UnitNew" and len(unpacked) >= 1:
+                unit_name = str(unpacked[0])
+            elif signal_name == "JobNew" and len(unpacked) >= 3:
+                unit_name = str(unpacked[2])
+            else:
+                return
+            low = unit_name.strip().lower()
+            if not (low.endswith(".scope") or low.endswith(".service")):
+                return
+            if low.startswith(self._IGNORED_LAUNCH_UNIT_PREFIXES):
+                return
+            self.controller.on_app_launch_detected(unit_name)
+        except Exception:
+            LOGGER.debug("Error handling systemd %s signal", signal_name, exc_info=True)
+
+    def _subscribe_systemd_launch_events(self) -> None:
+        """Subscribe to systemd user UnitNew/JobNew so launching a new app process thaws frozen instances."""
+        try:
+            self.bus.call_sync(
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "Subscribe",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            self._systemd_subscribed = True
+        except Exception as exc:
+            LOGGER.debug("Could not call systemd Manager.Subscribe(): %s", exc)
+            return
+
+        for sig_name in ("UnitNew", "JobNew"):
+            try:
+                sub_id = self.bus.signal_subscribe(
+                    "org.freedesktop.systemd1",
+                    "org.freedesktop.systemd1.Manager",
+                    sig_name,
+                    "/org/freedesktop/systemd1",
+                    None,
+                    Gio.DBusSignalFlags.NONE,
+                    self._on_systemd_unit_or_job_new,
+                )
+                self._systemd_launch_sub_ids.append(int(sub_id))
+            except Exception as exc:
+                LOGGER.debug("Could not subscribe to systemd %s: %s", sig_name, exc)
+
+    @classmethod
+    def _is_desktop_ui_dbus_call(cls, iface: str, path: str) -> bool:
+        if iface in cls._DBUS_DESKTOP_UI_IFACES:
+            return True
+        if iface in ("org.freedesktop.DBus.Properties", "org.freedesktop.DBus.Introspectable"):
+            return any(
+                path == prefix or path.startswith(prefix + "/")
+                for prefix in cls._DBUS_DESKTOP_UI_PATH_PREFIXES
+            )
+        return False
+
+    @classmethod
+    def _is_launch_activation_dbus_call(cls, iface: str, member: str) -> bool:
+        if iface in cls._DBUS_LAUNCH_IFACES or iface.startswith("org.mozilla."):
+            return True
+        if member in cls._DBUS_LAUNCH_MEMBERS and not iface.startswith("org.freedesktop.DBus"):
+            return True
+        return False
+
+    def _handle_dbus_wake_call(
+        self, dest: str, iface: str, member: str, path: str = ""
+    ) -> bool:
+        with self._wake_lock:
+            self._pending_wake_keys.discard((dest, iface, member, path))
+        try:
+            if self.controller.paused:
+                return False
+            is_launch = self._is_launch_activation_dbus_call(iface, member)
+            is_desktop_ui = self._is_desktop_ui_dbus_call(iface, path)
+            if (
+                not is_launch
+                and not is_desktop_ui
+                and self.controller.effective_config.ipc_guard_mode != "wake"
+            ):
+                return False
+            frozen_set = set(self.controller.frozen_units)
+            if not frozen_set:
+                return False
+            pid_res = self.bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID",
+                GLib.Variant("(s)", (dest,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                500,
+                None,
+            )
+            pid = int(pid_res.unpack()[0])
+            if pid <= 0:
+                return False
+            unit = self.backend.get_unit_by_pid(pid)
+            if unit and unit in frozen_set:
+                short_iface = iface.rsplit(".", 1)[-1] if iface else "DBus"
+                if is_desktop_ui and not is_launch:
+                    self.controller.on_ipc_wake(unit, f"desktop:{short_iface}.{member}")
+                elif is_launch:
+                    self.controller.on_app_launch_wake(unit, f"dbus:{short_iface}.{member}")
+                else:
+                    self.controller.on_ipc_wake(unit, f"{short_iface}.{member}")
+        except Exception:
+            LOGGER.debug("D-Bus wake lookup failed for dest=%s", dest, exc_info=True)
+        return False  # GLib.SOURCE_REMOVE
+
+    def _on_wake_dbus_message(
+        self,
+        _connection: Gio.DBusConnection,
+        message: Gio.DBusMessage,
+        incoming: bool,
+    ) -> Gio.DBusMessage | None:
+        if incoming and message.get_message_type() == Gio.DBusMessageType.METHOD_CALL:
+            dest = message.get_destination() or ""
+            iface = message.get_interface() or ""
+            member = message.get_member() or ""
+            raw_path = message.get_path()
+            path = raw_path if isinstance(raw_path, str) else ""
+            if not dest or dest in ("org.freedesktop.DBus", DBUS_NAME):
+                return None
+            if iface.startswith("org.freedesktop.DBus") and not self._is_desktop_ui_dbus_call(iface, path):
+                return None
+            key = (dest, iface, member, path)
+            with self._wake_lock:
+                if len(self._pending_wake_keys) >= 64 or key in self._pending_wake_keys:
+                    return None
+                self._pending_wake_keys.add(key)
+            GLib.idle_add(self._handle_dbus_wake_call, dest, iface, member, path)
+        return None  # Drop on monitor connection (never reply)
+
+    def _start_dbus_wake_monitor(self) -> None:
+        try:
+            addr = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION, None)
+            conn = Gio.DBusConnection.new_for_address_sync(
+                addr,
+                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+                | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                None,
+                None,
+            )
+            conn.set_exit_on_close(False)
+            rules = [
+                # Always-on app launch / tray / menu / desktop UI interfaces (KDE, GTK, XDG, Mozilla)
+                "type='method_call',interface='org.kde.StatusNotifierItem'",
+                "type='method_call',interface='com.canonical.dbusmenu'",
+                "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/StatusNotifierItem'",
+                "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/org/kde/StatusNotifierItem'",
+                "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/org/ayatana/NotificationItem'",
+                "type='method_call',interface='org.freedesktop.DBus.Properties',path_namespace='/org/mpris/MediaPlayer2'",
+                "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/StatusNotifierItem'",
+                "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/org/kde/StatusNotifierItem'",
+                "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/org/ayatana/NotificationItem'",
+                "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/org/mpris/MediaPlayer2'",
+                "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/MenuBar'",
+                "type='method_call',interface='org.freedesktop.DBus.Introspectable',path_namespace='/com/canonical/menu'",
+                "type='method_call',interface='org.freedesktop.Application'",
+                "type='method_call',interface='org.kde.KDBusService'",
+                "type='method_call',interface='org.freedesktop.FileManager1'",
+                "type='method_call',interface='org.gtk.Application'",
+                "type='method_call',interface='org.gtk.Actions'",
+                # Catch custom single-instance remote-open calls (e.g. org.mozilla.firefox.OpenURL)
+                "type='method_call',member='OpenURL'",
+                "type='method_call',member='CommandLine'",
+                "type='method_call',member='Activate'",
+                "type='method_call',member='ActivateAction'",
+                "type='method_call',member='Open'",
+                # Background IPC services (respects ipc_guard_mode == 'wake')
+                "type='method_call',interface='org.freedesktop.secrets'",
+                "type='method_call',interface='org.mpris.MediaPlayer2'",
+                "type='method_call',interface='org.mpris.MediaPlayer2.Player'",
+            ]
+            conn.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.Monitoring",
+                "BecomeMonitor",
+                GLib.Variant("(asu)", (rules, 0)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            self._wake_filter_id = int(conn.add_filter(self._on_wake_dbus_message))
+            self._wake_bus = conn
+            LOGGER.debug("Started passive D-Bus launch & wake-on-call monitor")
+        except Exception as exc:
+            LOGGER.debug("Passive D-Bus wake monitor unavailable: %s", exc)
+            self._wake_bus = None
+
+    def _on_method_call(
+        self,
+        _connection: Gio.DBusConnection,
+        _sender: str,
+        _object_path: str,
+        _interface_name: str,
+        method_name: str,
+        parameters: GLib.Variant,
+        invocation: Gio.DBusMethodInvocation,
+    ) -> None:
+        try:
+            if method_name == "OnFocusChanged":
+                pid, resource_class, is_fullscreen = parameters.unpack()
+                self.controller.on_focus_changed(int(pid), str(resource_class), bool(is_fullscreen))
+                invocation.return_value(None)
+            elif method_name == "OnWindowTracked":
+                pid, resource_class = parameters.unpack()
+                self.controller.on_window_tracked(int(pid), str(resource_class))
+                invocation.return_value(None)
+            elif method_name == "OnWindowClosed":
+                (pid,) = parameters.unpack()
+                self.controller.on_window_closed(int(pid))
+                invocation.return_value(None)
+            elif method_name == "OnWindowUnresponsive":
+                (pid,) = parameters.unpack()
+                self.controller.on_window_unresponsive(int(pid))
+                invocation.return_value(None)
+            elif method_name == "OnWindowWake":
+                pid, reason = parameters.unpack()
+                self.controller.on_window_wake(int(pid), str(reason))
+                invocation.return_value(None)
+            elif method_name == "OnVisibleWindowsChanged":
+                (pids_json,) = parameters.unpack()
+                raw_pids = json.loads(str(pids_json))
+                if not isinstance(raw_pids, list):
+                    raise ValueError("pids_json must be a JSON array")
+                self.controller.on_visible_windows_changed(
+                    [int(p) for p in raw_pids if isinstance(p, (int, float)) and not isinstance(p, bool)]
+                )
+                invocation.return_value(None)
+            elif method_name == "OnMonitorStateChanged":
+                other_pids_json, fs_classes_json = parameters.unpack()
+                raw_other_pids = json.loads(str(other_pids_json))
+                raw_fs_classes = json.loads(str(fs_classes_json))
+                if not isinstance(raw_other_pids, list) or not isinstance(raw_fs_classes, list):
+                    raise ValueError("OnMonitorStateChanged arguments must be JSON arrays")
+                self.controller.on_monitor_state_changed(
+                    [int(p) for p in raw_other_pids if isinstance(p, (int, float)) and not isinstance(p, bool)],
+                    [str(c) for c in raw_fs_classes if isinstance(c, str)],
+                )
+                invocation.return_value(None)
+            elif method_name == "SetExtraAllowlist":
+                (csv_list,) = parameters.unpack()
+                self.controller.set_extra_allowlist(str(csv_list))
+                invocation.return_value(None)
+            elif method_name == "GetStatus":
+                payload = json.dumps(self.controller.get_status())
+                invocation.return_value(GLib.Variant("(s)", (payload,)))
+            elif method_name == "ResetMonitorStats":
+                ok = self.controller.reset_monitor_stats()
+                invocation.return_value(GLib.Variant("(b)", (bool(ok),)))
+            elif method_name == "FreezeNow":
+                payload = json.dumps(self.controller.freeze_now())
+                invocation.return_value(GLib.Variant("(s)", (payload,)))
+            elif method_name == "ThawUnit":
+                (unit_name,) = parameters.unpack()
+                ok = self.controller.thaw_unit_by_name(str(unit_name), reason="dbus_thaw_unit")
+                invocation.return_value(GLib.Variant("(b)", (bool(ok),)))
+            elif method_name == "ThawAll":
+                thawed = self.controller.thaw_all("dbus_thaw_all")
+                invocation.return_value(GLib.Variant("(as)", (thawed,)))
+            elif method_name == "TogglePaused":
+                paused = self.controller.toggle_paused()
+                invocation.return_value(GLib.Variant("(b)", (paused,)))
+            elif method_name == "ReloadConfig":
+                new_cfg = load_config(self.config_path)
+                extra = load_kwin_extra_allowlist(self.kwinrc_path)
+                self.controller.reload_config(new_cfg, extra_allowlist=extra)
+                self.config = new_cfg
+                invocation.return_value(GLib.Variant("(b)", (True,)))
+            else:
+                invocation.return_dbus_error(
+                    f"{DBUS_IFACE}.UnknownMethod",
+                    f"Unknown method: {method_name}",
+                )
+        except Exception as exc:
+            LOGGER.exception("Error handling D-Bus method %s", method_name)
+            invocation.return_dbus_error(f"{DBUS_IFACE}.Error", str(exc))
+
+    def _register_dbus_object(self) -> None:
+        node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
+        self._reg_id = self.bus.register_object(
+            DBUS_PATH,
+            node_info.interfaces[0],
+            self._on_method_call,
+            None,
+            None,
+        )
+        LOGGER.info("Registered D-Bus object %s on %s", DBUS_PATH, DBUS_NAME)
+
+    def _on_name_acquired(self, _connection: Gio.DBusConnection, name: str) -> None:
+        eff = self.controller.effective_config
+        LOGGER.info(
+            "Acquired session D-Bus name %s (profile=%s, power=%s, mode=%s, debounce=%ds, dry_run=%s, monitor=%s, extra_allowlist=%s)",
+            name,
+            self.controller.active_profile_name,
+            self.controller.power_state.source,
+            eff.trigger_mode,
+            eff.debounce_seconds,
+            eff.dry_run,
+            eff.monitor_stats,
+            list(self.controller.extra_allowlist),
+        )
+
+    def _on_name_lost(self, _connection: Gio.DBusConnection | None, name: str) -> None:
+        LOGGER.error("Lost or could not acquire D-Bus name %s; exiting", name)
+        self.loop.quit()
+
+    def _handle_shutdown_signal(self, signum: int) -> bool:
+        sig_name = signal.Signals(signum).name
+        LOGGER.info("Received %s; thawing tracked units and shutting down", sig_name)
+        self.loop.quit()
+        return False
+
+    def _failsafe_cleanup(self, reason: str) -> None:
+        if self._monitor_timer_id is not None:
+            try:
+                GLib.source_remove(self._monitor_timer_id)
+            except Exception:
+                pass
+            self._monitor_timer_id = None
+        if self._ipc_poll_timer_id is not None:
+            try:
+                GLib.source_remove(self._ipc_poll_timer_id)
+            except Exception:
+                pass
+            self._ipc_poll_timer_id = None
+        for sub_id in self._tray_sub_ids:
+            try:
+                self.bus.signal_unsubscribe(sub_id)
+            except Exception:
+                pass
+        self._tray_sub_ids.clear()
+        for sub_id in self._systemd_launch_sub_ids:
+            try:
+                self.bus.signal_unsubscribe(sub_id)
+            except Exception:
+                pass
+        self._systemd_launch_sub_ids.clear()
+        if self._systemd_subscribed:
+            try:
+                self.bus.call_sync(
+                    "org.freedesktop.systemd1",
+                    "/org/freedesktop/systemd1",
+                    "org.freedesktop.systemd1.Manager",
+                    "Unsubscribe",
+                    None,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    500,
+                    None,
+                )
+            except Exception:
+                pass
+            self._systemd_subscribed = False
+        if self._wake_bus is not None:
+            try:
+                if self._wake_filter_id is not None:
+                    self._wake_bus.remove_filter(self._wake_filter_id)
+                self._wake_bus.close_sync(None)
+            except Exception:
+                pass
+            self._wake_bus = None
+            self._wake_filter_id = None
+        if self._upower_sub_id is not None and self.system_bus is not None:
+            try:
+                self.system_bus.signal_unsubscribe(self._upower_sub_id)
+            except Exception:
+                pass
+            self._upower_sub_id = None
+        try:
+            self.controller.thaw_all(reason)
+        except Exception:
+            LOGGER.exception("Error during failsafe thaw_all(%s)", reason)
+        if self._reg_id is not None:
+            try:
+                self.bus.unregister_object(self._reg_id)
+            except Exception:
+                pass
+            self._reg_id = None
+        if self._owner_id is not None:
+            try:
+                Gio.bus_unown_name(self._owner_id)
+            except Exception:
+                pass
+            self._owner_id = None
+
+    def run(self) -> int:
+        # Thaw any units left over from a previous unexpected crash on startup
+        # (both from StateStore and from a live systemd sweep).
+        try:
+            live_frozen = find_frozen_systemd_app_units(self.backend)
+            if live_frozen:
+                self.controller.frozen_units.update(live_frozen)
+        except Exception:
+            LOGGER.debug("Startup live systemd sweep failed", exc_info=True)
+
+        if self.controller.frozen_units:
+            LOGGER.warning(
+                "Found %d frozen unit(s) on startup; thawing as failsafe",
+                len(self.controller.frozen_units),
+            )
+            self.controller.thaw_all("startup_recovery")
+
+        self._subscribe_power_events()
+        self._subscribe_tray_events()
+        self._subscribe_systemd_launch_events()
+        self._start_dbus_wake_monitor()
+        self._monitor_timer_id = int(GLib.timeout_add_seconds(2, self._on_monitor_tick))
+        self._ipc_poll_timer_id = int(GLib.timeout_add(300, self._on_ipc_poll_tick))
+
+        # Register the D-Bus object before owning the bus name so callers never race.
+        self._register_dbus_object()
+        self._owner_id = Gio.bus_own_name_on_connection(
+            self.bus,
+            DBUS_NAME,
+            Gio.BusNameOwnerFlags.NONE,
+            self._on_name_acquired,
+            self._on_name_lost,
+        )
+
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            _UNIX_SIGNAL_ADD(
+                GLib.PRIORITY_HIGH, sig, self._handle_shutdown_signal, sig
+            )
+
+        exit_code = 0
+        try:
+            self.loop.run()
+        except BaseException:
+            LOGGER.exception("Unhandled exception in daemon main loop")
+            exit_code = 1
+        finally:
+            self._failsafe_cleanup("daemon_exit")
+        return exit_code
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="FreezerCTL user session daemon")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=default_config_path(),
+        help="Path to config.toml (default: ~/.config/freezerctl/config.toml)",
+    )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=default_state_path(),
+        help="Path to runtime state file (default: /run/user/$UID/freezerctl.state)",
+    )
+    parser.add_argument(
+        "--kwinrc",
+        type=Path,
+        default=default_kwinrc_path(),
+        help="Path to kwinrc for optional KWin Script ExtraAllowlist (default: ~/.config/kwinrc)",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Enable debug logging",
+    )
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+
+    daemon = FreezerCTLDaemon(
+        config_path=args.config,
+        state_path=args.state_file,
+        kwinrc_path=args.kwinrc,
+    )
+    return daemon.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,672 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""CLI, TUI, btop-style monitor, System Doctor, and KDE app picker control utility."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+# Support running both from the repo's src/ directory and installed ~/.local/bin/
+for candidate_dir in (
+    Path(__file__).resolve().parent,
+    Path.home() / ".local" / "lib" / "freezerctl",
+):
+    if (candidate_dir / "freezer_core.py").exists():
+        if str(candidate_dir) not in sys.path:
+            sys.path.insert(0, str(candidate_dir))
+        break
+
+from freezer_core import (
+    DBUS_IFACE,
+    DBUS_NAME,
+    DBUS_PATH,
+    GioSystemdBackend,
+    StateStore,
+    default_config_path,
+    default_state_path,
+)
+from freezer_doctor import (
+    find_frozen_systemd_app_units,
+    format_doctor_text,
+    run_doctor,
+)
+
+
+class _CompactSubcommandHelpFormatter(argparse.HelpFormatter):
+    """Render subcommands cleanly in a single column without `{cmd1,cmd2,...}`."""
+
+    def _format_action(self, action: argparse.Action) -> str:
+        if isinstance(action, argparse._SubParsersAction):
+            parts = [super()._format_action(sub) for sub in action._get_subactions()]
+            return self._join_parts(parts)
+        return super()._format_action(action)
+
+
+class _FreezerArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser with concise single-line errors instead of dumping full menus."""
+
+    def error(self, message: str) -> None:
+        m = re.search(r"invalid choice:\s*'([^']+)'", message)
+        if m:
+            bad = m.group(1)
+            print(
+                f"{self.prog}: unrecognized command '{bad}'. Try '{self.prog} -h' or '{self.prog} --help'.",
+                file=sys.stderr,
+            )
+            self.exit(2)
+        print(
+            f"{self.prog}: {message}. Try '{self.prog} -h' or '{self.prog} --help'.",
+            file=sys.stderr,
+        )
+        self.exit(2)
+
+
+def _call_daemon(method: str, params: Any | None = None) -> Any | None:
+    try:
+        import gi
+
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        return bus.call_sync(
+            DBUS_NAME,
+            DBUS_PATH,
+            DBUS_IFACE,
+            method,
+            params,
+            None,
+            Gio.DBusCallFlags.NONE,
+            3000,
+            None,
+        )
+    except Exception:
+        return None
+
+
+def _systemd_freezer_state(unit_name: str) -> str:
+    try:
+        return GioSystemdBackend().get_freezer_state(unit_name)
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "show", unit_name, "-p", "FreezerState", "--value"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=True,
+        )
+        return proc.stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _emergency_thaw_unit(unit_name: str) -> bool:
+    """Thaw a unit via systemd session D-Bus, falling back to systemctl --user thaw."""
+    try:
+        GioSystemdBackend().thaw_unit(unit_name)
+        return True
+    except Exception:
+        pass
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "thaw", unit_name],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        return True
+    except Exception as exc:
+        print(f"Warning: failed to thaw {unit_name}: {exc}", file=sys.stderr)
+        return False
+
+
+def _send_notification(title: str, body: str, icon: str) -> None:
+    if not shutil.which("notify-send"):
+        return
+    try:
+        subprocess.run(
+            [
+                "notify-send",
+                "--app-name=FreezerCTL",
+                f"--icon={icon}",
+                title,
+                body,
+            ],
+            check=False,
+            timeout=3,
+        )
+    except Exception:
+        pass
+
+
+def fetch_status_dict(state_file: Path) -> dict[str, Any]:
+    res = _call_daemon("GetStatus")
+    if res is not None:
+        data = json.loads(res.unpack()[0])
+        data["daemon_running"] = True
+        return data
+
+    store = StateStore(state_file)
+    units = sorted(store.load())
+    return {
+        "daemon_running": False,
+        "state_file": str(state_file),
+        "frozen_units": [{"unit": u, "freezer_state": _systemd_freezer_state(u)} for u in units],
+    }
+
+
+def _reload_daemon() -> tuple[bool, str]:
+    res = _call_daemon("ReloadConfig")
+    if res is None:
+        return False, "daemon not running or config.toml invalid"
+    if not bool(res.unpack()[0]):
+        return False, "daemon rejected reload"
+    return True, "Configuration reloaded."
+
+
+def _reset_monitor_stats_action() -> tuple[bool, str]:
+    res = _call_daemon("ResetMonitorStats")
+    if res is None:
+        return False, "Daemon is not running on session D-Bus."
+    if not bool(res.unpack()[0]):
+        return False, "Failed to reset monitor counters."
+    return True, "Session CPU/RAM savings counters reset."
+
+
+def _freeze_now_action() -> tuple[bool, str]:
+    res = _call_daemon("FreezeNow")
+    if res is None:
+        return False, "Daemon is not running on session D-Bus."
+
+    data = json.loads(res.unpack()[0])
+    if not data.get("ok"):
+        reason = data.get("reason")
+        if reason == "paused":
+            return False, "Freezing is paused — resume first."
+        if reason == "not_fullscreen":
+            return False, "Fullscreen mode active, but no non-allowlisted fullscreen app is focused."
+        if reason == "awaiting_focus_sync":
+            return False, "Waiting for initial window focus event from KWin — switch or click a window first."
+        return False, f"Freeze now skipped ({reason})."
+
+    frozen = list(data.get("frozen") or [])
+    postponed = dict(data.get("postponed") or {})
+    dry_run = bool(data.get("dry_run"))
+    verb = "Dry-run froze" if dry_run else "Froze"
+
+    if frozen and postponed:
+        return True, f"{verb} {len(frozen)} app(s); postponed {len(postponed)} by guards."
+    if frozen:
+        return True, f"{verb} {len(frozen)} eligible app(s) immediately."
+    if postponed:
+        return True, f"Postponed {len(postponed)} app(s) due to active safety guards."
+    return True, "No additional eligible background apps to freeze."
+
+
+def _thaw_unit_action(state_file: Path, unit_name: str) -> tuple[bool, str]:
+    unit = unit_name.strip()
+    if not unit:
+        return False, "No unit specified."
+
+    try:
+        import gi
+
+        gi.require_version("GLib", "2.0")
+        from gi.repository import GLib
+
+        res = _call_daemon("ThawUnit", GLib.Variant("(s)", (unit,)))
+    except Exception:
+        res = None
+
+    if res is not None:
+        if bool(res.unpack()[0]):
+            return True, f"Thawed {unit}."
+        return False, f"Unit {unit} was not frozen."
+
+    store = StateStore(state_file)
+    tracked = store.load()
+    if _emergency_thaw_unit(unit):
+        if unit in tracked:
+            tracked.discard(unit)
+            store.save(tracked)
+        return True, f"Thawed {unit} (direct systemd fallback)."
+    return False, f"Failed to thaw {unit}."
+
+
+def _thaw_all_action(
+    state_file: Path,
+    *,
+    sweep_systemd: bool = True,
+) -> tuple[bool, str, list[str]]:
+    thawed: list[str] = []
+    failed: set[str] = set()
+
+    res = _call_daemon("ThawAll")
+    if res is not None:
+        thawed.extend(list(res.unpack()[0]))
+
+    store = StateStore(state_file)
+    remaining = sorted(store.load())
+    for unit_name in remaining:
+        if _emergency_thaw_unit(unit_name):
+            if unit_name not in thawed:
+                thawed.append(unit_name)
+        else:
+            failed.add(unit_name)
+
+    # Safety net: sweep systemd directly for any app units still stuck in a frozen state
+    # (e.g. if the daemon crashed and the runtime state file was cleared or missing).
+    if sweep_systemd:
+        for unit_name in find_frozen_systemd_app_units():
+            if unit_name not in thawed:
+                if _emergency_thaw_unit(unit_name):
+                    thawed.append(unit_name)
+                else:
+                    failed.add(unit_name)
+
+    if failed:
+        store.save(failed)
+        return False, f"Thawed {len(thawed)} unit(s); failed to thaw {len(failed)} unit(s).", thawed
+    if remaining:
+        store.clear()
+
+    if thawed:
+        return True, f"Thawed {len(thawed)} unit(s).", thawed
+    return True, "No frozen units to thaw.", thawed
+
+
+def _toggle_pause_action() -> tuple[bool, str]:
+    res = _call_daemon("TogglePaused")
+    if res is None:
+        _send_notification("FreezerCTL", "Daemon is not running.", "dialog-warning")
+        return False, "Daemon is not running on session D-Bus."
+
+    is_paused = bool(res.unpack()[0])
+    if is_paused:
+        _send_notification(
+            "FreezerCTL Paused",
+            "Automatic background freezing is paused and all frozen apps were thawed.",
+            "media-playback-pause",
+        )
+        return True, "PAUSED (all frozen apps thawed)."
+
+    _send_notification(
+        "FreezerCTL Resumed",
+        "Automatic background app freezing is active.",
+        "media-playback-start",
+    )
+    return True, "RESUMED automatic background freezing."
+
+
+def cmd_status(state_file: Path, as_json: bool) -> int:
+    status_data = fetch_status_dict(state_file)
+    daemon_running = bool(status_data.get("daemon_running"))
+
+    if as_json:
+        print(json.dumps(status_data, indent=2))
+        return 0
+
+    if not daemon_running:
+        print("Daemon:       stopped (not reachable on session D-Bus)")
+    else:
+        state_str = "PAUSED" if status_data.get("paused") else "ACTIVE"
+        dry_str = " (DRY-RUN)" if status_data.get("dry_run") else ""
+        pwr = status_data.get("power") or {}
+        prof = status_data.get("active_profile") or "default"
+        print(f"Daemon:       running — {state_str}{dry_str}")
+        print(f"Profile:      {prof} (power={pwr.get('source', 'desktop')}, auto={status_data.get('auto_power_profiles', False)})")
+        print(f"Trigger mode: {status_data.get('trigger_mode')}")
+        print(f"Debounce:     {status_data.get('debounce_seconds')}s")
+        print(
+            f"Guards:       audio={status_data.get('skip_if_playing_audio')}, "
+            f"busy={status_data.get('skip_if_busy')} "
+            f"(cpu>={status_data.get('busy_cpu_percent')}%, "
+            f"io>={status_data.get('busy_io_write_kbps')} KB/s), "
+            f"inhibited={status_data.get('skip_if_inhibited')}, "
+            f"tray={status_data.get('skip_tray_only_apps')}, "
+            f"ipc={status_data.get('ipc_guard_mode', 'wake')}, "
+            f"other_mon={status_data.get('keep_other_monitor_fullscreen', True)}, "
+            f"fuse={status_data.get('skip_fuse_mounts', True)}, "
+            f"visible={status_data.get('skip_visible_windows')}"
+        )
+        extra = status_data.get("extra_allowlist") or []
+        if extra:
+            print(f"Extra (KWin): {', '.join(extra)}")
+        focused = status_data.get("focused") or {}
+        if focused.get("pid"):
+            print(
+                f"Focused:      {focused.get('resource_class')} "
+                f"(pid={focused.get('pid')}, unit={focused.get('unit')}, "
+                f"fullscreen={focused.get('is_fullscreen')})"
+            )
+
+    frozen_units = status_data.get("frozen_units") or []
+    print(f"Frozen units ({len(frozen_units)}):")
+    if not frozen_units:
+        print("  (none)")
+    else:
+        for entry in frozen_units:
+            print(f"  - {entry['unit']}  [FreezerState={entry['freezer_state']}]")
+
+    postponed = status_data.get("postponed_units") or {}
+    if postponed:
+        print(f"Postponed units ({len(postponed)}):")
+        for unit, reason in postponed.items():
+            print(f"  - {unit}  [{reason}]")
+
+    dry_frozen = status_data.get("dry_run_frozen_units") or []
+    if dry_frozen:
+        print(f"Simulated dry-run frozen units ({len(dry_frozen)}):")
+        for unit in dry_frozen:
+            print(f"  - {unit}  [dry-run]")
+
+    return 0
+
+
+def cmd_doctor(config_file: Path, state_file: Path, as_json: bool) -> int:
+    is_tty = sys.stdout.isatty() and sys.stdin.isatty()
+    report = run_doctor(
+        cfg_path=config_file,
+        state_file=state_file,
+        probe_tty=(is_tty and not as_json),
+    )
+    if as_json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        locale_str = (
+            os.environ.get("LC_ALL") or os.environ.get("LC_CTYPE") or os.environ.get("LANG") or ""
+        ).lower()
+        unicode_ok = "utf" in locale_str or not locale_str
+        use_color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+        print(format_doctor_text(report, use_color=use_color, unicode_ok=unicode_ok))
+    return report.exit_code
+
+
+def cmd_freeze_now() -> int:
+    ok, msg = _freeze_now_action()
+    stream = sys.stdout if ok else sys.stderr
+    print(f"FreezerCTL: {msg}", file=stream)
+    return 0 if ok else 1
+
+
+def cmd_thaw_all(state_file: Path) -> int:
+    ok, msg, thawed = _thaw_all_action(state_file)
+    if thawed:
+        print("Thawed units:")
+        for unit_name in thawed:
+            print(f"  - {unit_name}")
+    if not ok:
+        print(f"Error: {msg}", file=sys.stderr)
+        return 1
+    if not thawed:
+        print(msg)
+    return 0
+
+
+def cmd_toggle() -> int:
+    ok, msg = _toggle_pause_action()
+    stream = sys.stdout if ok else sys.stderr
+    print(f"FreezerCTL: {msg}", file=stream)
+    return 0 if ok else 1
+
+
+def cmd_reload() -> int:
+    ok, msg = _reload_daemon()
+    if not ok:
+        print(f"Error: {msg}", file=sys.stderr)
+        return 1
+    print(f"FreezerCTL: {msg}")
+    return 0
+
+
+def cmd_pick(
+    config_file: Path,
+    state_file: Path,
+    force_tui: bool,
+    disable_graphics: bool = False,
+    theme_name: str | None = None,
+) -> int:
+    from freezer_tui import run_kdialog_picker, run_tui_picker_only
+
+    status = fetch_status_dict(state_file)
+    tracked = list(status.get("tracked_classes") or [])
+
+    has_gui = bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
+    if not force_tui and has_gui and shutil.which("kdialog"):
+        ok, msg = run_kdialog_picker(config_file, tracked, _reload_daemon)
+    else:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            err = "kdialog is not installed and no interactive terminal (TTY) is attached."
+            _send_notification(
+                "FreezerCTL",
+                f"{err} Run 'freezerctl pick' in a terminal.",
+                "dialog-warning",
+            )
+            print(f"Error: {err}", file=sys.stderr)
+            return 1
+        ok, msg = run_tui_picker_only(
+            config_file,
+            tracked,
+            _reload_daemon,
+            disable_graphics=disable_graphics,
+            theme_name=theme_name,
+        )
+
+    print(msg)
+    return 0 if ok else 1
+
+
+def cmd_monitor(
+    config_file: Path,
+    state_file: Path,
+    disable_graphics: bool = False,
+    theme_name: str | None = None,
+) -> int:
+    from freezer_tui import run_monitor_only
+
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print("Error: interactive monitor requires a terminal (TTY).", file=sys.stderr)
+        return 1
+
+    return run_monitor_only(
+        cfg_path=config_file,
+        fetch_status=lambda: fetch_status_dict(state_file),
+        do_thaw_unit=lambda u: _thaw_unit_action(state_file, u),
+        do_freeze_now=_freeze_now_action,
+        do_reset_stats=_reset_monitor_stats_action,
+        do_reload=_reload_daemon,
+        disable_graphics=disable_graphics,
+        theme_name=theme_name,
+    )
+
+
+def cmd_tui(
+    config_file: Path,
+    state_file: Path,
+    disable_graphics: bool = False,
+    theme_name: str | None = None,
+) -> int:
+    from freezer_tui import run_tui
+
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print("Error: interactive TUI requires a terminal (TTY).", file=sys.stderr)
+        return 1
+
+    return run_tui(
+        cfg_path=config_file,
+        fetch_status=lambda: fetch_status_dict(state_file),
+        do_toggle_pause=_toggle_pause_action,
+        do_thaw_all=lambda: _thaw_all_action(state_file)[:2],
+        do_reload=_reload_daemon,
+        do_thaw_unit=lambda u: _thaw_unit_action(state_file, u),
+        do_freeze_now=_freeze_now_action,
+        do_reset_stats=_reset_monitor_stats_action,
+        state_file=state_file,
+        disable_graphics=disable_graphics,
+        theme_name=theme_name,
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = _FreezerArgumentParser(
+        prog="freezerctl",
+        usage="%(prog)s [options] [command]",
+        description="Control CLI, interactive TUI, btop-style monitor, System Doctor, and app picker for FreezerCTL",
+        formatter_class=_CompactSubcommandHelpFormatter,
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=default_config_path(),
+        help="Path to config.toml (default: ~/.config/freezerctl/config.toml)",
+    )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        default=default_state_path(),
+        help="Path to runtime state file (default: /run/user/$UID/freezerctl.state)",
+    )
+    parser.add_argument(
+        "--no-graphics",
+        action="store_true",
+        help="Disable terminal Kitty/Sixel image icons and use pure text/Unicode mode",
+    )
+    parser.add_argument(
+        "--theme",
+        type=str,
+        default=None,
+        help="Override TUI/monitor color theme (e.g. frost, terminal, kde, catppuccin, nord, gruvbox, tokyo-night, dracula, rose-pine, monochrome)",
+    )
+    subparsers = parser.add_subparsers(
+        dest="command",
+        title="commands",
+        metavar="",
+        parser_class=_FreezerArgumentParser,
+    )
+
+    p_status = subparsers.add_parser("status", help="Show daemon and frozen unit status")
+    p_status.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    p_doc = subparsers.add_parser(
+        "doctor", help="Run system health, dependency, daemon, and guard diagnostics"
+    )
+    p_doc.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    subparsers.add_parser(
+        "freeze-now", help="Immediately freeze eligible running background apps"
+    )
+    subparsers.add_parser("thaw-all", help="Force-thaw every frozen app unit immediately")
+    subparsers.add_parser("toggle", help="Pause or resume automatic freezing")
+    subparsers.add_parser("reload", help="Reload config.toml without restarting the daemon")
+
+    p_pick = subparsers.add_parser(
+        "pick", help="Open interactive app checklist (KDE kdialog or TUI)"
+    )
+    p_pick.add_argument(
+        "--tui",
+        action="store_true",
+        help="Use the terminal checklist instead of KDE kdialog",
+    )
+    p_pick.add_argument(
+        "--no-graphics",
+        action="store_true",
+        dest="pick_no_graphics",
+        help="Disable terminal image icons in TUI picker",
+    )
+    p_pick.add_argument(
+        "--theme",
+        type=str,
+        default=None,
+        dest="pick_theme",
+        help="Override TUI picker color theme",
+    )
+
+    p_mon = subparsers.add_parser(
+        "monitor", help="Open btop-inspired live CPU/RAM & savings monitor"
+    )
+    p_mon.add_argument(
+        "--no-graphics",
+        action="store_true",
+        dest="mon_no_graphics",
+        help="Disable terminal image icons",
+    )
+    p_mon.add_argument(
+        "--theme",
+        type=str,
+        default=None,
+        dest="mon_theme",
+        help="Override monitor color theme",
+    )
+
+    p_tui = subparsers.add_parser("tui", help="Open interactive terminal control dashboard")
+    p_tui.add_argument(
+        "--no-graphics",
+        action="store_true",
+        dest="tui_no_graphics",
+        help="Disable terminal image icons in TUI",
+    )
+    p_tui.add_argument(
+        "--theme",
+        type=str,
+        default=None,
+        dest="tui_theme",
+        help="Override TUI color theme",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    no_gfx = bool(
+        args.no_graphics
+        or getattr(args, "tui_no_graphics", False)
+        or getattr(args, "pick_no_graphics", False)
+        or getattr(args, "mon_no_graphics", False)
+    )
+    chosen_theme = (
+        getattr(args, "tui_theme", None)
+        or getattr(args, "mon_theme", None)
+        or getattr(args, "pick_theme", None)
+        or args.theme
+    )
+    if args.command is None or args.command == "tui":
+        return cmd_tui(args.config, args.state_file, disable_graphics=no_gfx, theme_name=chosen_theme)
+    if args.command == "monitor":
+        return cmd_monitor(args.config, args.state_file, disable_graphics=no_gfx, theme_name=chosen_theme)
+    if args.command == "status":
+        return cmd_status(args.state_file, as_json=args.json)
+    if args.command == "doctor":
+        return cmd_doctor(args.config, args.state_file, as_json=args.json)
+    if args.command == "freeze-now":
+        return cmd_freeze_now()
+    if args.command == "thaw-all":
+        return cmd_thaw_all(args.state_file)
+    if args.command == "toggle":
+        return cmd_toggle()
+    if args.command == "reload":
+        return cmd_reload()
+    if args.command == "pick":
+        return cmd_pick(
+            args.config,
+            args.state_file,
+            force_tui=args.tui,
+            disable_graphics=no_gfx,
+            theme_name=chosen_theme,
+        )
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

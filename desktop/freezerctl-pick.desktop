@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=FreezerCTL — Select Apps
+Comment=Choose which background apps FreezerCTL is allowed to freeze
+Exec=freezerctl pick
+Icon=preferences-system-windows
+Terminal=false
+Categories=Utility;System;

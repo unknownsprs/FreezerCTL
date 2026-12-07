@@ -1,0 +1,18 @@
+{
+    "KPackageStructure": "KWin/Script",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Local User"
+            }
+        ],
+        "Description": "Notifies the FreezerCTL user daemon over session D-Bus when active window focus or fullscreen state changes.",
+        "EnabledByDefault": false,
+        "Id": "freezerctl",
+        "License": "GPL-3.0-or-later",
+        "Name": "FreezerCTL",
+        "Version": "1.0.0"
+    },
+    "X-KDE-ConfigModule": "kwin/effects/configs/kcm_kwin4_genericscripted",
+    "X-Plasma-API": "javascript"
+}

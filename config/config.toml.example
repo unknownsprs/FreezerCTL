@@ -1,0 +1,100 @@
+# FreezerCTL configuration
+# Installed location: ~/.config/freezerctl/config.toml
+
+# Trigger mode for automatic freezing:
+#   "fullscreen" - freeze allowlisted background apps when a non-allowlisted app is fullscreen
+#   "unfocused"  - freeze allowlisted apps after they lose focus for debounce_seconds
+trigger_mode = "fullscreen"
+
+# Seconds to wait before freezing eligible background apps.
+# Thawing when returning focus or exiting fullscreen is always immediate (0s).
+debounce_seconds = 5
+
+# Explicit opt-in allowlist of KWin resourceClass / app names eligible to be frozen.
+# Matching is case-insensitive. Empty by default — use `freezerctl pick` or add app
+# names here to opt in. Nothing outside this list is ever frozen, and core desktop,
+# audio, D-Bus, and systemd units (plasma-*, kwin*, pipewire*, wireplumber*, dbus*,
+# systemd*, etc.) are always hard-denylisted.
+allowlist = []
+
+# Skip/postpone freezing any app whose systemd unit currently has an active
+# PipeWire or PulseAudio playback/capture stream (music, voice calls, mic, etc.).
+skip_if_playing_audio = true
+
+# Skip/postpone freezing if the app is actively doing work over the debounce window:
+# saving files, downloading (.part/.crdownload), indexing, or sustained CPU/disk I/O.
+skip_if_busy = true
+busy_cpu_percent = 15.0        # Sustained % of 1 CPU core
+busy_io_write_kbps = 128.0     # Sustained disk write rate in KB/s
+
+# Skip/postpone freezing if the app holds an active KDE PowerDevil or systemd-logind
+# blocking inhibitor (explicitly requesting not to be suspended/idled during a task).
+skip_if_inhibited = true
+
+# Skip/postpone freezing apps closed to the system tray (no open window, owned tray icon).
+skip_tray_only_apps = true
+
+# Minimized tray & background IPC/LAN service guard:
+#   "wake"       - Smart Wake (default): freezes minimized apps, auto-thaws on tray clicks,
+#                  D-Bus calls, or incoming local/LAN IPC traffic (e.g. KeePassXC browser
+#                  extension, Syncthing, LocalSend, KDE Connect), then re-freezes after 15s.
+#   "keep_awake" - Always Keep Awake: never freezes apps with a tray icon or active listening
+#                  IPC/LAN service socket even when minimized.
+#   "off"        - Disabled: freezes minimized tray/service apps without IPC auto-wake.
+ipc_guard_mode = "wake"
+
+# On multi-monitor setups, keep a fullscreen or maximized app on top of another monitor
+# awake while you use your main monitor (hidden windows behind it and smaller floating
+# windows still freeze normally).
+keep_other_monitor_fullscreen = true
+
+# Skip/postpone freezing any unit whose cgroup hosts an active FUSE filesystem
+# (/dev/fuse — e.g. Type-2 AppImages, sshfs, rclone, VeraCrypt). Freezing an
+# in-cgroup FUSE daemon deadlocks KDE panels, Solid, and file managers in kernel
+# D state. Tip: run AppImages with APPIMAGE_EXTRACT_AND_RUN=1 to freeze safely.
+skip_fuse_mounts = true
+
+# Optional: skip freezing any uncovered visible unfocused window (e.g. side-by-side browsers
+# or floating windows). Buried/covered windows still freeze properly.
+skip_visible_windows = false
+
+# Live CPU/RAM & Savings cgroup v2 monitor (btop-inspired view in Settings).
+# OFF by default for zero background sampling overhead.
+monitor_stats = false
+
+# TUI & Live Monitor color theme:
+#   "frost" (default), "terminal" (16-color ANSI), "kde" (KDE Plasma sync),
+#   "catppuccin", "nord", "gruvbox", "tokyo-night", "dracula", "rose-pine",
+#   "monochrome", or any custom ~/.config/freezerctl/themes/<name>.toml
+theme = "frost"
+
+# Profiles & laptop AC/Battery automatic profile switching.
+active_profile = "default"
+auto_power_profiles = false
+ac_profile = "plugged_in"
+battery_profile = "battery"
+
+# Safety default: log intended freezes/thaws without calling systemd FreezeUnit/ThawUnit.
+# Inspect logs with: journalctl --user -u freezerctl -f
+# Set to false once you have verified behavior on your system.
+dry_run = true
+
+# Optional per-app trigger mode overrides ("fullscreen" or "unfocused").
+# Apps not listed here inherit the global trigger_mode above.
+# [app_modes]
+# discord = "fullscreen"
+
+# Optional per-app freeze delay overrides in seconds (e.g. 3, 5, 10, 15, 30).
+# Apps not listed here inherit the global debounce_seconds above.
+# [app_delays]
+# discord = 15
+# zen = 3
+
+# Optional custom profiles (built-in defaults: plugged_in, battery, gaming).
+# [profiles.plugged_in]
+# trigger_mode = "fullscreen"
+# debounce_seconds = 10
+#
+# [profiles.battery]
+# trigger_mode = "unfocused"
+# debounce_seconds = 3

@@ -463,6 +463,15 @@ def reload_kwin_script_action(
     if dbus_tool is None:
         return False, "Failed to reload KWin scripts: none of qdbus6, qdbus-qt6, qdbus, or gdbus found."
     if dbus_tool == "gdbus":
+        runner(
+            [
+                "gdbus", "call", "--session",
+                "--dest", "org.kde.KWin",
+                "--object-path", "/Scripting",
+                "--method", "org.kde.kwin.Scripting.unloadScript",
+                KWIN_SCRIPT_ID,
+            ]
+        )
         rc1, _, err1 = runner(
             [
                 "gdbus", "call", "--session",
@@ -480,6 +489,15 @@ def reload_kwin_script_action(
             ]
         )
     else:
+        runner(
+            [
+                dbus_tool,
+                "org.kde.KWin",
+                "/Scripting",
+                "org.kde.kwin.Scripting.unloadScript",
+                KWIN_SCRIPT_ID,
+            ]
+        )
         rc1, _, err1 = runner([dbus_tool, "org.kde.KWin", "/KWin", "reconfigure"])
         rc2, _, err2 = runner([dbus_tool, "org.kde.KWin", "/Scripting", "start"])
     if rc1 == 0 or rc2 == 0:

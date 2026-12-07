@@ -48,8 +48,10 @@ for cand in qdbus6 qdbus-qt6 qdbus; do
     fi
 done
 if [[ -n "${QDBUS_CMD}" ]]; then
+    "${QDBUS_CMD}" org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "${KWIN_SCRIPT_ID}" >/dev/null 2>&1 || true
     "${QDBUS_CMD}" org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true
 elif command -v gdbus >/dev/null 2>&1; then
+    gdbus call --session --dest org.kde.KWin --object-path /Scripting --method org.kde.kwin.Scripting.unloadScript "${KWIN_SCRIPT_ID}" >/dev/null 2>&1 || true
     gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.reconfigure >/dev/null 2>&1 || true
 fi
 

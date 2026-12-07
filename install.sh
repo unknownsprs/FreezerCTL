@@ -79,9 +79,11 @@ systemctl --user restart freezerctl.service
 
 echo "==> Reloading KWin scripts..."
 if [[ -n "${QDBUS_CMD}" ]]; then
+    "${QDBUS_CMD}" org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "${KWIN_SCRIPT_ID}" >/dev/null 2>&1 || true
     "${QDBUS_CMD}" org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true
     "${QDBUS_CMD}" org.kde.KWin /Scripting start >/dev/null 2>&1 || true
 elif command -v gdbus >/dev/null 2>&1; then
+    gdbus call --session --dest org.kde.KWin --object-path /Scripting --method org.kde.kwin.Scripting.unloadScript "${KWIN_SCRIPT_ID}" >/dev/null 2>&1 || true
     gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.reconfigure >/dev/null 2>&1 || true
     gdbus call --session --dest org.kde.KWin --object-path /Scripting --method org.kde.kwin.Scripting.start >/dev/null 2>&1 || true
 fi

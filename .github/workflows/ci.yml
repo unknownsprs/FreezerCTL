@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PyGObject runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-gi gir1.2-glib-2.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Python unit & integration tests
+        run: /usr/bin/python3 -m unittest discover -s tests -v
+
+      - name: Check KWin script JavaScript syntax
+        run: node --check kwin-script/contents/code/main.js
+
+      - name: Check shell script syntax
+        run: bash -n install.sh uninstall.sh

@@ -2490,5 +2490,27 @@ class TestWholeBranchReviewFixes(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(store.load(), set())
 
+    def test_reload_kwin_script_action_unloads_before_reconfigure_and_start(self) -> None:
+        from freezer_doctor import reload_kwin_script_action
+
+        for tool_name in ("qdbus6", "gdbus"):
+            cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str]) -> tuple[int, str, str]:
+                cmds.append(cmd)
+                return 0, "", ""
+
+            ok, _msg = reload_kwin_script_action(
+                run_cmd=fake_run,
+                which=lambda name, t=tool_name: f"/usr/bin/{name}" if name in ("kwriteconfig6", t) else None,
+            )
+            self.assertTrue(ok)
+            dbus_cmds = [c for c in cmds if c[0] == tool_name]
+            self.assertEqual(len(dbus_cmds), 3, f"expected unload+reconfigure+start for {tool_name}, got {dbus_cmds}")
+            self.assertTrue(any("unloadScript" in arg for arg in dbus_cmds[0]), dbus_cmds)
+            self.assertIn("freezerctl", dbus_cmds[0])
+            self.assertTrue(any("reconfigure" in arg for arg in dbus_cmds[1]), dbus_cmds)
+            self.assertTrue(any("start" in arg for arg in dbus_cmds[2]), dbus_cmds)
+
 if __name__ == "__main__":
     unittest.main()

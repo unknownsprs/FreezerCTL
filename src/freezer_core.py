@@ -23,6 +23,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -102,9 +103,11 @@ HARD_DENYLIST_PATTERNS: tuple[str, ...] = (
 )
 
 _HEX_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
-_SCOPE_SUFFIX_RE = re.compile(r"(?:@autostart|@[0-9a-fA-F-]+|-\d+)$")
-# KDE Plasma 6 KIO launches .desktop GUI apps as transient app-<id>@<hex-uuid>.service units.
-_TRANSIENT_APP_SERVICE_RE = re.compile(r"^app-.+@[0-9a-fA-F]{8,}\.service$")
+_SCOPE_SUFFIX_RE = re.compile(
+    r"(?:@autostart|@[0-9a-fA-F-]+|-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|-[0-9a-fA-F]{16,}|-\d+)$"
+)
+# KDE Plasma 6 KIO launches .desktop GUI apps as transient app-<id>@<uuid>.service or @autostart.service units.
+_TRANSIENT_APP_SERVICE_RE = re.compile(r"^app-.+@(?:autostart|[0-9a-fA-F-]{8,})\.service$")
 
 
 def is_freezable_app_unit_type(unit_name: str | None) -> bool:
@@ -285,22 +288,63 @@ def is_denylisted(unit_name: str, resource_class: str = "") -> bool:
     return False
 
 
+def _allowlist_candidates(raw: str) -> list[str]:
+    normalized = raw.strip().lower()
+    if not normalized:
+        return []
+    candidates = [normalized]
+    if "." in normalized:
+        leaf = normalized.rsplit(".", 1)[-1].strip()
+        if leaf and leaf not in _GENERIC_IDENTITY_SEGMENTS and leaf not in candidates:
+            candidates.append(leaf)
+    return candidates
+
+
 def is_allowlisted(name: str, allowlist: tuple[str, ...]) -> bool:
     """Return True if a KWin resourceClass or scope slug matches the explicit allowlist."""
     if not name or not allowlist:
         return False
-    normalized = name.strip().lower()
-    candidates = [normalized]
-    if "." in normalized:
-        candidates.append(normalized.rsplit(".", 1)[-1])
+    name_candidates = _allowlist_candidates(name)
+    if not name_candidates:
+        return False
 
-    for entry in allowlist:
+    for raw_entry in allowlist:
+        entry = raw_entry.strip().lower()
+        if not entry:
+            continue
         has_glob = any(ch in entry for ch in "*?[")
-        for cand in candidates:
-            if has_glob:
+        if has_glob:
+            for cand in name_candidates:
                 if fnmatch.fnmatchcase(cand, entry):
                     return True
-            elif cand == entry:
+            continue
+        entry_candidates = _allowlist_candidates(entry)
+        for cand in name_candidates:
+            if cand in entry_candidates:
+                return True
+    return False
+
+
+def _unit_matches_resource_class(unit_name: str, resource_class: str) -> bool:
+    """Return True if a systemd app unit's identity relates to the window's resourceClass."""
+    u_tokens = app_identity_tokens(unit_name)
+    c_tokens = app_identity_tokens("", resource_class)
+    if not u_tokens or not c_tokens:
+        return False
+    if u_tokens & c_tokens:
+        return True
+    for u in u_tokens:
+        if len(u) < 3 or u in _GENERIC_IDENTITY_SEGMENTS:
+            continue
+        for c in c_tokens:
+            if len(c) < 3 or c in _GENERIC_IDENTITY_SEGMENTS:
+                continue
+            if (
+                c.startswith(u + "-")
+                or c.startswith(u + "_")
+                or u.startswith(c + "-")
+                or u.startswith(c + "_")
+            ):
                 return True
     return False
 
@@ -790,9 +834,12 @@ def parse_cgroup_unit(cgroup_text: str, uid: int | None = None) -> str | None:
         idx = cg_path.find(marker)
         if idx == -1:
             continue
-        leaf = cg_path.rstrip("/").rsplit("/", 1)[-1]
-        if is_freezable_app_unit_type(leaf):
-            return leaf
+        rel = cg_path[idx + len(marker) :].strip("/")
+        if not rel:
+            continue
+        for segment in reversed(rel.split("/")):
+            if is_freezable_app_unit_type(segment):
+                return segment
     return None
 
 
@@ -2311,6 +2358,72 @@ class DesktopInhibitorInspector:
         return InhibitorSnapshot(blocking_pids=blocking_pids, inhibited_apps=inhibited_apps)
 
 
+class _AsyncRefreshCache:
+    """Thread-safe TTL cache supporting synchronous (test) and non-blocking (daemon) refresh."""
+
+    def __init__(
+        self,
+        fetch_fn: Callable[[], Any],
+        initial_value: Any,
+        *,
+        ttl_seconds: float,
+        non_blocking: bool = False,
+        name: str = "freezer-refresh",
+    ) -> None:
+        self._fetch_fn = fetch_fn
+        self._ttl_seconds = max(0.05, float(ttl_seconds))
+        self._non_blocking = bool(non_blocking)
+        self._name = name
+        self._lock = threading.Lock()
+        self._value = initial_value
+        self._cache_ts: float = 0.0
+        self._refreshing: bool = False
+
+    def get(self, *, now: float | None = None) -> Any:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            has_cache = self._cache_ts > 0.0
+            fresh = has_cache and (ts - self._cache_ts) < self._ttl_seconds
+            if fresh:
+                return self._value
+            if self._non_blocking:
+                cached = self._value
+                if not self._refreshing:
+                    self._refreshing = True
+                    t = threading.Thread(
+                        target=self._run_background_refresh,
+                        name=self._name,
+                        daemon=True,
+                    )
+                    t.start()
+                return cached
+
+        value = self._fetch_fn()
+        end_ts = time.monotonic() if now is None else max(ts, time.monotonic())
+        with self._lock:
+            self._value = value
+            self._cache_ts = end_ts
+        return value
+
+    def _run_background_refresh(self) -> None:
+        try:
+            value = self._fetch_fn()
+            end_ts = time.monotonic()
+            with self._lock:
+                self._value = value
+                self._cache_ts = end_ts
+        except Exception as exc:
+            LOGGER.warning("Background refresh %s failed: %s", self._name, exc)
+        finally:
+            with self._lock:
+                self._refreshing = False
+
+
+def _is_no_such_unit_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "nosuchunit" in text or "not loaded" in text
+
+
 class GioSystemdBackend:
     """Session systemd D-Bus client via PyGObject Gio.
 
@@ -2318,7 +2431,7 @@ class GioSystemdBackend:
     (FreezeUnit / ThawUnit) so systemd FreezerState always stays synchronized.
     """
 
-    def __init__(self, bus: Any | None = None) -> None:
+    def __init__(self, bus: Any | None = None, pid_cache_ttl: float = 2.0) -> None:
         import gi
 
         gi.require_version("Gio", "2.0")
@@ -2327,6 +2440,20 @@ class GioSystemdBackend:
         self._Gio = Gio
         self._GLib = GLib
         self._bus = bus or Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self._pid_cache_ttl = max(0.0, float(pid_cache_ttl))
+        self._pid_cache: dict[int, tuple[float, str | None]] = {}
+        self._pid_cache_lock = threading.Lock()
+
+    def invalidate_pid_cache(self, pid: int | None = None) -> None:
+        cache = getattr(self, "_pid_cache", None)
+        lock = getattr(self, "_pid_cache_lock", None)
+        if cache is None or lock is None:
+            return
+        with lock:
+            if pid is None:
+                cache.clear()
+            else:
+                cache.pop(pid, None)
 
     def _call_manager(self, method: str, params: Any | None = None, timeout_ms: int = 5000) -> Any:
         return self._bus.call_sync(
@@ -2361,27 +2488,56 @@ class GioSystemdBackend:
     def get_unit_by_pid(self, pid: int) -> str | None:
         if pid <= 0:
             return None
+        ttl = getattr(self, "_pid_cache_ttl", 0.0)
+        cache = getattr(self, "_pid_cache", None)
+        lock = getattr(self, "_pid_cache_lock", None)
+        now = time.monotonic()
+        if ttl > 0.0 and cache is not None and lock is not None:
+            with lock:
+                cached = cache.get(pid)
+                if cached is not None and (now - cached[0]) < ttl:
+                    return cached[1]
+
+        resolved: str | None = None
         try:
             res = self._call_manager("GetUnitByPID", self._GLib.Variant("(u)", (pid,)))
             unit_path = res.unpack()[0]
             unit_id = self._get_unit_property(unit_path, "Id")
             if isinstance(unit_id, str) and unit_id:
-                return unit_id
+                resolved = unit_id
         except Exception as exc:
             LOGGER.debug("GetUnitByPID(%d) via D-Bus failed (%s); trying /proc fallback", pid, exc)
 
-        cgroup_path = Path(f"/proc/{pid}/cgroup")
-        try:
-            return parse_cgroup_unit(cgroup_path.read_text(encoding="utf-8"))
-        except OSError:
-            return None
+        if resolved is None:
+            cgroup_path = Path(f"/proc/{pid}/cgroup")
+            try:
+                resolved = parse_cgroup_unit(cgroup_path.read_text(encoding="utf-8"))
+            except OSError:
+                resolved = None
 
-    def _get_unit_path(self, unit_name: str) -> str | None:
+        if ttl > 0.0 and cache is not None and lock is not None:
+            with lock:
+                if len(cache) > 1024:
+                    cutoff = time.monotonic() - ttl
+                    stale = [k for k, (ts, _) in cache.items() if ts < cutoff]
+                    for k in stale:
+                        cache.pop(k, None)
+                cache[pid] = (time.monotonic(), resolved)
+        return resolved
+
+    def _get_unit_path_status(self, unit_name: str) -> tuple[str | None, str]:
         try:
             res = self._call_manager("GetUnit", self._GLib.Variant("(s)", (unit_name,)))
-            return str(res.unpack()[0])
-        except Exception:
-            return None
+            return str(res.unpack()[0]), "ok"
+        except Exception as exc:
+            if _is_no_such_unit_error(exc):
+                return None, "not-found"
+            LOGGER.debug("GetUnit(%s) transient D-Bus error: %s", unit_name, exc)
+            return None, "unknown"
+
+    def _get_unit_path(self, unit_name: str) -> str | None:
+        unit_path, _ = self._get_unit_path_status(unit_name)
+        return unit_path
 
     def get_control_group(self, unit_name: str) -> str | None:
         unit_path = self._get_unit_path(unit_name)
@@ -2407,13 +2563,15 @@ class GioSystemdBackend:
             return False
 
     def get_freezer_state(self, unit_name: str) -> str:
-        unit_path = self._get_unit_path(unit_name)
+        unit_path, status = self._get_unit_path_status(unit_name)
         if not unit_path:
-            return "not-found"
+            return status
         try:
             val = self._get_unit_property(unit_path, "FreezerState")
             return str(val)
         except Exception as exc:
+            if _is_no_such_unit_error(exc):
+                return "not-found"
             LOGGER.debug("FreezerState lookup failed for %s: %s", unit_name, exc)
             return "unknown"
 
@@ -2423,28 +2581,32 @@ class GioSystemdBackend:
     def thaw_unit(self, unit_name: str) -> None:
         self._call_manager("ThawUnit", self._GLib.Variant("(s)", (unit_name,)))
 
-    def list_running_scopes(self) -> list[str]:
-        """List running user .scope and KDE transient app-*@<uuid>.service units."""
+    def list_running_scopes(self, *, raise_on_error: bool = False) -> list[str]:
+        """List running/abandoned user .scope and KDE transient app-*@*.service units."""
         try:
             res = self._call_manager(
                 "ListUnitsByPatterns",
-                self._GLib.Variant("(asas)", (["running"], ["*.scope", "app-*@*.service"])),
+                self._GLib.Variant(
+                    "(asas)", (["running", "abandoned"], ["*.scope", "app-*@*.service"])
+                ),
             )
             units = res.unpack()[0]
             return [str(u[0]) for u in units if u and is_freezable_app_unit_type(str(u[0]))]
         except Exception as exc:
             LOGGER.debug("ListUnitsByPatterns failed: %s", exc)
+            if raise_on_error:
+                raise
             return []
 
-    def list_app_units(self) -> list[str]:
-        """List active or deactivating user .scope and KDE transient app-*@<uuid>.service units."""
+    def list_app_units(self, *, raise_on_error: bool = False) -> list[str]:
+        """List active, abandoned, or deactivating user .scope and KDE app-*@*.service units."""
         try:
             res = self._call_manager(
                 "ListUnitsByPatterns",
                 self._GLib.Variant(
                     "(asas)",
                     (
-                        ["running", "stop-sigterm", "stop-sigkill", "final-sigterm"],
+                        ["running", "abandoned", "stop-sigterm", "stop-sigkill", "final-sigterm"],
                         ["*.scope", "app-*@*.service"],
                     ),
                 ),
@@ -2453,6 +2615,8 @@ class GioSystemdBackend:
             return [str(u[0]) for u in units if u and is_freezable_app_unit_type(str(u[0]))]
         except Exception as exc:
             LOGGER.debug("ListUnitsByPatterns (app units) failed: %s", exc)
+            if raise_on_error:
+                raise
             return self.list_running_scopes()
 
 
@@ -2636,9 +2800,15 @@ class FreezerController:
             list(self.effective_allowlist),
         )
 
-        # Safety: if an app was removed from extra_allowlist while frozen, thaw it immediately.
-        active_frozen = list(self.frozen_units | self.dry_run_frozen_units)
-        for unit_name in active_frozen:
+        # Safety: if an app was removed from extra_allowlist while frozen/pending/postponed,
+        # thaw it immediately and cancel any pending freeze timers.
+        affected_units = (
+            set(self.frozen_units)
+            | set(self.dry_run_frozen_units)
+            | {k for k in self._pending_timers if k != self.FULLSCREEN_TIMER_KEY}
+            | set(self.postponed_units.keys())
+        )
+        for unit_name in sorted(affected_units):
             unit_classes = [
                 cls
                 for pid, cls in self.tracked_windows.items()
@@ -2651,7 +2821,9 @@ class FreezerController:
             )
             if not still_eligible:
                 self._cancel_timer(unit_name)
-                self._thaw_unit(unit_name, reason="removed_from_allowlist")
+                self.postponed_units.pop(unit_name, None)
+                if self._is_unit_frozen_live(unit_name):
+                    self._thaw_unit(unit_name, reason="removed_from_allowlist")
 
         if not self.paused and self._has_focus_event:
             self._reconcile_background_units()
@@ -2693,19 +2865,72 @@ class FreezerController:
         if not is_freezable_app_unit_type(unit_name):
             return False
         assert unit_name is not None
+        if not unit_name.lower().startswith("app-"):
+            return False
         if is_denylisted(unit_name, resource_class):
             return False
         allowlist = self.effective_allowlist
+        slug = extract_scope_slug(unit_name)
         if resource_class:
             if not is_allowlisted(resource_class, allowlist):
                 return False
-        else:
-            if not unit_name.lower().startswith("app-"):
+            if not is_allowlisted(slug, allowlist) and not _unit_matches_resource_class(
+                unit_name, resource_class
+            ):
                 return False
-            slug = extract_scope_slug(unit_name)
+        else:
             if not is_allowlisted(slug, allowlist):
                 return False
         return True
+
+    def _is_unit_frozen_live(self, unit_name: str) -> bool:
+        """Return True if unit_name is tracked frozen or live systemd reports a frozen state."""
+        if unit_name in self.frozen_units or unit_name in self.dry_run_frozen_units:
+            return True
+        try:
+            state = self.backend.get_freezer_state(unit_name).strip().lower()
+        except Exception:
+            return False
+        return state in self._FROZEN_SYSTEMD_STATES
+
+    def _matching_app_units(
+        self,
+        unit_name: str | None = None,
+        resource_class: str = "",
+        pool: set[str] | None = None,
+    ) -> list[str]:
+        """Resolve ALL sibling units sharing the app identity (Flatpak/Zypak multi-unit safe)."""
+        target_tokens = app_identity_tokens(unit_name or "", resource_class)
+        candidates: set[str] = set()
+        if pool is not None:
+            candidates.update(pool)
+        else:
+            candidates.update(self.backend.list_running_scopes())
+            candidates.update(self.frozen_units)
+            candidates.update(self.dry_run_frozen_units)
+            candidates.update(
+                k for k in self._pending_timers if k != self.FULLSCREEN_TIMER_KEY
+            )
+        if unit_name:
+            candidates.add(unit_name)
+
+        matched: set[str] = set()
+        for cand in candidates:
+            if not cand:
+                continue
+            if unit_name and cand == unit_name:
+                matched.add(cand)
+                continue
+            if not target_tokens:
+                continue
+            if not is_freezable_app_unit_type(cand):
+                continue
+            if is_denylisted(cand):
+                continue
+            cand_tokens = app_identity_tokens(cand, self._unit_classes.get(cand, ""))
+            if cand_tokens & target_tokens:
+                matched.add(cand)
+        return sorted(matched)
 
     def on_window_tracked(self, pid: int, resource_class: str) -> None:
         if pid <= 0 or not resource_class.strip():

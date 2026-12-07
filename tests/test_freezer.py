@@ -306,7 +306,6 @@ class TestDenylistAndAllowlist(unittest.TestCase):
                 ("systemd-journald.service", "systemd"),
                 ("init.scope", "init"),
                 ("app-discord-123.service", "discord"),
-                ("app-discord@autostart.service", "discord"),
             ]
             for unit, cls in blocked_cases:
                 self.assertFalse(
@@ -315,6 +314,9 @@ class TestDenylistAndAllowlist(unittest.TestCase):
                 )
 
             self.assertTrue(controller.is_unit_eligible("app-discord-11523.scope", "discord"))
+            self.assertTrue(
+                controller.is_unit_eligible("app-discord@autostart.service", "discord")
+            )
             self.assertTrue(
                 controller.is_unit_eligible(
                     "app-helium@329054ce04c44bf381fa3f6d8d213dd6.service", "helium-browser"

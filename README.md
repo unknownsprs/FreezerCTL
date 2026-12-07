@@ -4,6 +4,9 @@ Automatic background app freezer for **KDE Plasma 6** using Linux **cgroup v2** 
 
 FreezerCTL pauses allowlisted background desktop apps (browsers, Electron/Flatpak apps, chat clients, etc.) when you switch away or enter fullscreen, freeing CPU cycles and battery without killing your tabs or app state—and thaws them immediately when you return focus, unminimize a window, or click a system tray icon.
 
+> [!NOTE]
+> This project was written entirely by AI with human oversight, testing, and review.
+
 ---
 
 ## Features & Safety Guards

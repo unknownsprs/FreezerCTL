@@ -189,5 +189,176 @@ class TestPhase1ACorePrimitives(unittest.TestCase):
             self.assertEqual(set(matched), {u_svc, u_scope1, u_scope2})
 
 
+
+def _run_main_js_harness(scenario_js: str) -> Any:
+    """Execute kwin-script/contents/code/main.js inside a mock KWin 6 Node.js VM."""
+    main_js_path = str(REPO_ROOT / "kwin-script" / "contents" / "code" / "main.js")
+    runner = f"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync({json.dumps(main_js_path)}, 'utf8');
+
+function makeSignal() {{
+    const listeners = [];
+    return {{
+        listeners,
+        connect(fn) {{ listeners.push(fn); }},
+        disconnect(fn) {{
+            const idx = listeners.indexOf(fn);
+            if (idx >= 0) listeners.splice(idx, 1);
+        }},
+        emit(...args) {{
+            for (const fn of listeners.slice()) fn(...args);
+        }},
+    }};
+}}
+
+const timers = [];
+class FakeQTimer {{
+    constructor() {{
+        this.interval = 0;
+        this.singleShot = false;
+        this.active = false;
+        this.timeout = makeSignal();
+        timers.push(this);
+    }}
+    start(ms) {{
+        if (typeof ms === 'number') this.interval = ms;
+        this.active = true;
+    }}
+    stop() {{
+        this.active = false;
+    }}
+    trigger() {{
+        if (!this.active) return;
+        if (this.singleShot) this.active = false;
+        this.timeout.emit();
+    }}
+}}
+
+function makeWindow(opts) {{
+    const w = Object.assign({{
+        internalId: 'win-' + Math.random().toString(36).slice(2),
+        pid: 100,
+        resourceClass: 'discord',
+        fullScreen: false,
+        noBorder: false,
+        maximizeMode: 0,
+        minimized: false,
+        hidden: false,
+        onAllDesktops: true,
+        desktops: [],
+        activities: ['act-1'],
+        output: {{ name: 'DP-1', geometry: {{ x: 0, y: 0, width: 1920, height: 1080 }} }},
+        frameGeometry: {{ x: 100, y: 100, width: 800, height: 600 }},
+        desktopWindow: false,
+        dock: false,
+        popupWindow: false,
+        specialWindow: false,
+        notification: false,
+        criticalNotification: false,
+        onScreenDisplay: false,
+        tooltip: false,
+        appletPopup: false,
+        splash: false,
+        unresponsive: false,
+        fullScreenChanged: makeSignal(),
+        frameGeometryChanged: makeSignal(),
+        decorationPolicyChanged: makeSignal(),
+        noBorderChanged: makeSignal(),
+        outputChanged: makeSignal(),
+        minimizedChanged: makeSignal(),
+        hiddenChanged: makeSignal(),
+        desktopsChanged: makeSignal(),
+        activitiesChanged: makeSignal(),
+        unresponsiveChanged: makeSignal(),
+        closed: makeSignal(),
+    }}, opts || {{}});
+    return w;
+}}
+
+const dbusCalls = [];
+let readConfigImpl = (_k, def) => def;
+let pingResponse = 'daemon-id-1';
+
+const windows = [];
+const workspace = {{
+    activeWindow: null,
+    currentDesktop: {{ id: 'desk-1' }},
+    currentActivity: 'act-1',
+    windowList() {{ return windows.slice(); }},
+    windowActivated: makeSignal(),
+    windowAdded: makeSignal(),
+    windowRemoved: makeSignal(),
+    currentDesktopChanged: makeSignal(),
+    currentActivityChanged: makeSignal(),
+}};
+
+const options = {{ configChanged: makeSignal() }};
+
+function callDBus(service, path, iface, method, ...args) {{
+    let cb = null;
+    if (args.length > 0 && typeof args[args.length - 1] === 'function') {{
+        cb = args.pop();
+    }}
+    dbusCalls.push({{ service, path, iface, method, args }});
+    if (method === 'Ping' && cb) {{
+        cb(pingResponse);
+    }}
+}}
+
+const setReadConfig = (fn) => {{ readConfigImpl = fn; }};
+const setPingResponse = (val) => {{ pingResponse = val; }};
+const sandbox = {{
+    console,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    QTimer: FakeQTimer,
+    workspace,
+    options,
+    callDBus,
+    readConfig: (k, def) => readConfigImpl(k, def),
+}};
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+{scenario_js}
+"""
+    proc = subprocess.run(
+        ["node", "-e", runner],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"Node harness failed (rc={proc.returncode}):\n{proc.stderr}")
+    return json.loads(proc.stdout.strip())
+
+
+class TestPhase1AKWinAllowlist(unittest.TestCase):
+    def test_send_extra_allowlist_does_not_wipe_on_read_config_error(self) -> None:
+        result = _run_main_js_harness("""
+            setReadConfig(() => { throw new Error('config unavailable'); });
+            vm.runInContext(code, sandbox);
+            const callsOnError = dbusCalls.filter(c => c.method === 'SetExtraAllowlist');
+
+            dbusCalls.length = 0;
+            setReadConfig((_k, _def) => 'discord,spotify');
+            vm.runInContext('sendExtraAllowlist();', sandbox);
+            const callsOnSuccess = dbusCalls.filter(c => c.method === 'SetExtraAllowlist');
+
+            console.log(JSON.stringify({ callsOnError, callsOnSuccess }));
+        """)
+        self.assertEqual(result["callsOnError"], [])
+        self.assertEqual(len(result["callsOnSuccess"]), 1)
+        self.assertEqual(result["callsOnSuccess"][0]["args"], ["discord,spotify"])
+
 if __name__ == "__main__":
     unittest.main()

@@ -46,7 +46,7 @@ function sendExtraAllowlist() {
     try {
         rawCsv = safeString(readConfig("ExtraAllowlist", ""));
     } catch (_err) {
-        rawCsv = "";
+        return;
     }
     callDBus(
         DBUS_SERVICE,

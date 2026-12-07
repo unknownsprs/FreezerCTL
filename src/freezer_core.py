@@ -1064,24 +1064,32 @@ def extract_blocking_logind_inhibitors(
     return results
 
 
+def _inhibitor_app_tokens(raw_app: str) -> set[str]:
+    base = os.path.basename(raw_app.strip()) or raw_app.strip()
+    tokens = app_identity_tokens("", base)
+    return {tok for tok in tokens if tok and tok not in _GENERIC_IDENTITY_SEGMENTS}
+
+
 def extract_powerdevil_inhibitors(
-    raw_inhibitions: list[list[str] | tuple[str, ...]],
+    raw_inhibitions: list[list[Any] | tuple[Any, ...]],
 ) -> dict[str, str]:
-    """Map normalized app identifiers from KDE PowerDevil ListInhibitions to reasons."""
+    """Map normalized app identifiers from KDE PowerDevil/ScreenSaver inhibitions to reasons."""
     inhibited: dict[str, str] = {}
     for entry in raw_inhibitions:
         if len(entry) < 2:
             continue
-        raw_app = str(entry[0]).strip()
-        raw_reason = str(entry[1]).strip() or "active inhibition"
+        if len(entry) >= 3 and isinstance(entry[0], int) and not isinstance(entry[0], bool):
+            raw_app = str(entry[1]).strip()
+            raw_reason = str(entry[2]).strip() or "active inhibition"
+        else:
+            raw_app = str(entry[0]).strip()
+            raw_reason = str(entry[1]).strip() or "active inhibition"
         if not raw_app:
             continue
-        app_base = os.path.basename(raw_app).strip().lower()
-        reason = f"desktop inhibitor ({os.path.basename(raw_app) or raw_app}: {raw_reason})"
-        if app_base:
-            inhibited[app_base] = reason
-            if "." in app_base:
-                inhibited[app_base.rsplit(".", 1)[-1]] = reason
+        display_app = os.path.basename(raw_app) or raw_app
+        reason = f"desktop inhibitor ({display_app}: {raw_reason})"
+        for tok in _inhibitor_app_tokens(raw_app):
+            inhibited[tok] = reason
     return inhibited
 
 
@@ -2534,22 +2542,103 @@ class ResourceMonitor:
 
 
 class DesktopInhibitorInspector:
-    """Queries systemd-logind blocking locks and KDE PowerDevil inhibitions."""
+    """Queries systemd-logind blocking locks, KDE PowerDevil, and ScreenSaver inhibitions."""
 
-    def __init__(self, session_bus: Any | None = None, system_bus: Any | None = None) -> None:
+    def __init__(
+        self,
+        session_bus: Any | None = None,
+        system_bus: Any | None = None,
+        *,
+        cache_ttl: float = 2.0,
+        non_blocking: bool = False,
+    ) -> None:
         import gi
 
         gi.require_version("Gio", "2.0")
-        from gi.repository import Gio
+        from gi.repository import Gio, GLib
 
         self._Gio = Gio
+        self._GLib = GLib
         self._session_bus = session_bus or Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        try:
-            self._system_bus = system_bus or Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
-        except Exception:
-            self._system_bus = None
+        if system_bus is not None:
+            self._system_bus = system_bus
+        else:
+            try:
+                self._system_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            except Exception as exc:
+                LOGGER.warning("System D-Bus unavailable for logind inhibitor guard: %s", exc)
+                self._system_bus = None
+        self._cache_ttl = max(0.0, float(cache_ttl))
+        self._cache = (
+            _AsyncRefreshCache(
+                self._query_inhibitors_sync,
+                InhibitorSnapshot(),
+                ttl_seconds=self._cache_ttl,
+                non_blocking=non_blocking,
+                name="freezer-inhibitor-refresh",
+            )
+            if self._cache_ttl > 0.0
+            else None
+        )
 
-    def get_inhibitors(self) -> InhibitorSnapshot:
+    def _query_powerdevil_inhibitions(self) -> list[Any]:
+        # Prefer Plasma 6.5+ ActiveInhibitions property, falling back to ListInhibitions method.
+        try:
+            res = self._session_bus.call_sync(
+                POWERDEVIL_DBUS_NAME,
+                POWERDEVIL_POLICY_PATH,
+                DBUS_PROPERTIES_IFACE,
+                "Get",
+                self._GLib.Variant("(ss)", (POWERDEVIL_POLICY_IFACE, "ActiveInhibitions")),
+                None,
+                self._Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            raw = res.unpack()[0]
+            if hasattr(raw, "unpack"):
+                raw = raw.unpack()
+            if isinstance(raw, (list, tuple)):
+                return list(raw)
+        except Exception:
+            pass
+
+        res = self._session_bus.call_sync(
+            POWERDEVIL_DBUS_NAME,
+            POWERDEVIL_POLICY_PATH,
+            POWERDEVIL_POLICY_IFACE,
+            "ListInhibitions",
+            None,
+            None,
+            self._Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+        )
+        raw_pd = res.unpack()[0]
+        return list(raw_pd) if isinstance(raw_pd, (list, tuple)) else []
+
+    def _query_screensaver_inhibitions(self) -> list[Any]:
+        for path in ("/org/freedesktop/ScreenSaver", "/ScreenSaver"):
+            try:
+                res = self._session_bus.call_sync(
+                    "org.freedesktop.ScreenSaver",
+                    path,
+                    "org.freedesktop.ScreenSaver",
+                    "ListInhibitions",
+                    None,
+                    None,
+                    self._Gio.DBusCallFlags.NONE,
+                    1000,
+                    None,
+                )
+                raw = res.unpack()[0]
+                if isinstance(raw, (list, tuple)):
+                    return list(raw)
+            except Exception:
+                continue
+        return []
+
+    def _query_inhibitors_sync(self) -> InhibitorSnapshot:
         blocking_pids: dict[int, str] = {}
         inhibited_apps: dict[str, str] = {}
 
@@ -2571,29 +2660,31 @@ class DesktopInhibitorInspector:
                     if pid > 0:
                         blocking_pids[pid] = reason
                     if who:
-                        inhibited_apps[who.lower()] = reason
+                        for tok in _inhibitor_app_tokens(who):
+                            inhibited_apps.setdefault(tok, reason)
             except Exception as exc:
                 LOGGER.debug("logind ListInhibitors failed: %s", exc)
 
         try:
-            res = self._session_bus.call_sync(
-                POWERDEVIL_DBUS_NAME,
-                POWERDEVIL_POLICY_PATH,
-                POWERDEVIL_POLICY_IFACE,
-                "ListInhibitions",
-                None,
-                None,
-                self._Gio.DBusCallFlags.NONE,
-                2000,
-                None,
-            )
-            raw_pd = res.unpack()[0]
+            raw_pd = self._query_powerdevil_inhibitions()
             for app_key, reason in extract_powerdevil_inhibitors(raw_pd).items():
                 inhibited_apps.setdefault(app_key, reason)
         except Exception as exc:
-            LOGGER.debug("PowerDevil ListInhibitions failed: %s", exc)
+            LOGGER.debug("PowerDevil inhibition query failed: %s", exc)
+
+        try:
+            raw_ss = self._query_screensaver_inhibitions()
+            for app_key, reason in extract_powerdevil_inhibitors(raw_ss).items():
+                inhibited_apps.setdefault(app_key, reason)
+        except Exception as exc:
+            LOGGER.debug("ScreenSaver inhibition query failed: %s", exc)
 
         return InhibitorSnapshot(blocking_pids=blocking_pids, inhibited_apps=inhibited_apps)
+
+    def get_inhibitors(self) -> InhibitorSnapshot:
+        if self._cache is not None:
+            return self._cache.get()
+        return self._query_inhibitors_sync()
 
 
 class _AsyncRefreshCache:
@@ -3829,10 +3920,17 @@ class FreezerController:
             return {}, {}
         snap = self.inhibitor_inspector.get_inhibitors()
         inhibited_units: dict[str, str] = {}
+        pool = (
+            set(self.backend.list_running_scopes())
+            | set(self.frozen_units)
+            | set(self.dry_run_frozen_units)
+        )
         for pid, reason in snap.blocking_pids.items():
             unit = self.backend.get_unit_by_pid(pid)
             if unit:
                 inhibited_units[unit] = reason
+                for sibling in self._matching_app_units(unit, pool=pool):
+                    inhibited_units.setdefault(sibling, reason)
         return inhibited_units, snap.inhibited_apps
 
     def _find_inhibitor_reason(

@@ -1754,5 +1754,180 @@ class TestPhase3BusyGuard(unittest.TestCase):
             self.assertGreater(snap.io_unreadable_pids, 0)
             self.assertTrue(any("unreadable" in line.lower() or "eacces" in line.lower() or "permission" in line.lower() for line in cm.output))
 
+
+class TestPhase3InhibitorGuard(unittest.TestCase):
+    def test_extract_powerdevil_inhibitors_strips_desktop_suffix_and_filters_generic(self) -> None:
+        from freezer_core import extract_powerdevil_inhibitors
+
+        pd = extract_powerdevil_inhibitors(
+            [
+                ["com.discordapp.Discord.desktop", "Screen sharing"],
+                ["/usr/bin/org.kde.gwenview.desktop", "Slideshow"],
+            ]
+        )
+        self.assertIn("discord", pd)
+        self.assertIn("com.discordapp.discord", pd)
+        self.assertIn("gwenview", pd)
+        self.assertNotIn("desktop", pd)
+        self.assertNotIn("com", pd)
+        self.assertNotIn("org", pd)
+        self.assertNotIn("kde", pd)
+
+    def test_inhibitor_inspector_supports_active_inhibitions_property_screensaver_and_non_blocking(
+        self,
+    ) -> None:
+        import time
+        from unittest import mock
+        from freezer_core import DesktopInhibitorInspector, DBUS_PROPERTIES_IFACE
+
+        calls: list[tuple[str, str, str]] = []
+
+        class _FakeSessionBus:
+            def call_sync(
+                self, bus_name: str, path: str, iface: str, method: str, params: Any, *_rest: Any
+            ) -> Any:
+                calls.append((bus_name, iface, method))
+                if iface == DBUS_PROPERTIES_IFACE and method == "Get":
+                    prop_iface, prop_name = params.unpack()
+                    if prop_name == "ActiveInhibitions":
+                        # Plasma 6.5+ ActiveInhibitions property: a(ss) / a(uss)
+                        return _FakeVariant(
+                            ([("com.discordapp.Discord.desktop", "Voice call")],)
+                        )
+                if bus_name == "org.freedesktop.ScreenSaver" and method == "ListInhibitions":
+                    return _FakeVariant(([("com.obsproject.Studio", "Recording")],))
+                raise RuntimeError(f"unsupported {bus_name}.{iface}.{method}")
+
+        class _FakeSystemBus:
+            def call_sync(
+                self, bus_name: str, _path: str, _iface: str, method: str, *_rest: Any
+            ) -> Any:
+                if method == "ListInhibitors":
+                    import os
+                    return _FakeVariant(
+                        (
+                            [
+                                ("idle", "com.discordapp.Discord.desktop", "Screen share", "block", os.getuid(), 101),
+                                ("sleep", "NetworkManager", "delay lock", "delay", os.getuid(), 50),
+                            ],
+                        )
+                    )
+                raise RuntimeError(f"unexpected {bus_name}.{method}")
+
+        insp = DesktopInhibitorInspector(
+            session_bus=_FakeSessionBus(),
+            system_bus=_FakeSystemBus(),
+            cache_ttl=10.0,
+            non_blocking=False,
+        )
+        snap = insp.get_inhibitors()
+        self.assertIn(101, snap.blocking_pids)
+        self.assertNotIn(50, snap.blocking_pids)
+        self.assertIn("discord", snap.inhibited_apps)
+        self.assertIn("studio", snap.inhibited_apps)
+        self.assertNotIn("desktop", snap.inhibited_apps)
+
+        # Verify controller expands blocking PID to Flatpak sibling units
+        with tempfile.TemporaryDirectory() as tmp:
+            be = FakeSystemdBackend()
+            u_svc = "app-com.discordapp.Discord@aabbccdd11223344.service"
+            u_scope = "app-flatpak-com.discordapp.Discord-102.scope"
+            be.register_app(101, u_svc)
+            be.register_app(102, u_scope)
+            ctrl = FreezerController(
+                config=Config(
+                    allowlist=("discord",),
+                    trigger_mode="unfocused",
+                    debounce_seconds=0,
+                    skip_if_playing_audio=False,
+                    skip_if_busy=False,
+                    skip_if_inhibited=True,
+                    skip_tray_only_apps=False,
+                    dry_run=False,
+                ),
+                backend=be,
+                audio_inspector=FakeAudioInspector(),
+                state_store=StateStore(Path(tmp) / "state"),
+                scheduler=FakeScheduler(),
+                inhibitor_inspector=insp,
+            )
+            inh_units, _inh_apps = ctrl._collect_inhibitor_context()
+            self.assertIn(u_svc, inh_units)
+            self.assertIn(u_scope, inh_units)
+
+        # Verify non_blocking=True returns immediately with cached snapshot
+        nb_insp = DesktopInhibitorInspector(
+            session_bus=_FakeSessionBus(),
+            system_bus=_FakeSystemBus(),
+            cache_ttl=0.01,
+            non_blocking=True,
+        )
+        t0 = time.monotonic()
+        _ = nb_insp.get_inhibitors()
+        self.assertLess(time.monotonic() - t0, 0.2)
+
+    def test_doctor_inhibitor_probe_filters_delay_locks_and_warns_on_missing_powerdevil(self) -> None:
+        from unittest import mock
+        import freezer_doctor
+
+        # 1. run_doctor warns when logind_ok=True, powerdevil_ok=False
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text('allowlist = ["discord"]\n', encoding="utf-8")
+            report = freezer_doctor.run_doctor(
+                cfg_path=cfg_path,
+                state_file=Path(tmp) / "state",
+                kwinrc_path=Path(tmp) / "kwinrc",
+                probe_tty=False,
+                env={"XDG_SESSION_TYPE": "wayland", "KDE_SESSION_VERSION": "6", "PATH": "/usr/bin"},
+                fetch_daemon_status=lambda: {
+                    "paused": False,
+                    "dry_run": False,
+                    "focused": {"pid": 100, "class": "kitty", "unit": "app-kitty-100.scope"},
+                    "frozen_units": [],
+                    "dry_run_frozen_units": [],
+                    "postponed_units": {},
+                    "wake_monitor": {"active": True, "error": "", "reconnects": 0},
+                },
+                systemd_backend=FakeSystemdBackend(),
+                find_frozen_units=lambda: [],
+                probe_gi=lambda: (True, "ok"),
+                probe_pillow=lambda: (True, "ok"),
+                probe_tray=lambda: (True, 1, "1 tray"),
+                probe_netlink=lambda: {},
+                probe_become_monitor=lambda: (True, "ok"),
+                probe_inhibitors=lambda: (True, False, 0),
+                run_cmd=lambda _cmd: (0, "active", ""),
+            )
+            inh_checks = [c for c in report.checks if c.name == "Desktop inhibitor guard"]
+            self.assertEqual(len(inh_checks), 1)
+            self.assertEqual(inh_checks[0].status, "warn")
+            self.assertIn("PowerDevil", inh_checks[0].detail)
+
+        # 2. _default_probe_inhibitors counts only blocking logind locks (not delay locks)
+        import os
+
+        class _FakeBus:
+            def __init__(self, is_sys: bool) -> None:
+                self.is_sys = is_sys
+
+            def call_sync(self, *_args: Any, **_kwargs: Any) -> Any:
+                if self.is_sys:
+                    return _FakeVariant(
+                        (
+                            [
+                                ("sleep", "NM", "delay", "delay", os.getuid(), 10),
+                                ("idle", "discord", "call", "block", os.getuid(), 20),
+                            ],
+                        )
+                    )
+                return _FakeVariant(([("discord", "call")],))
+
+        with mock.patch("gi.repository.Gio.bus_get_sync", side_effect=[_FakeBus(True), _FakeBus(False)]):
+            logind_ok, pd_ok, cnt = freezer_doctor._default_probe_inhibitors()
+        self.assertTrue(logind_ok)
+        self.assertTrue(pd_ok)
+        self.assertEqual(cnt, 2)  # 1 blocking logind + 1 PowerDevil (delay lock excluded!)
+
 if __name__ == "__main__":
     unittest.main()

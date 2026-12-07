@@ -174,7 +174,7 @@ class FreezerCTLDaemon:
         self.audio = PipeWireAudioInspector(non_blocking=True)
         self.activity = LinuxActivityInspector(self.backend)
         self.inhibitors = DesktopInhibitorInspector(
-            session_bus=self.bus, system_bus=self.system_bus
+            session_bus=self.bus, system_bus=self.system_bus, non_blocking=True
         )
         self.power = LinuxPowerInspector(system_bus=self.system_bus)
         self.resources = LinuxResourceInspector(self.backend)

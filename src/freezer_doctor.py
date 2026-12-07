@@ -17,6 +17,7 @@ from freezer_core import (
     DBUS_IFACE,
     DBUS_NAME,
     DBUS_PATH,
+    DBUS_PROPERTIES_IFACE,
     LOGIND_DBUS_NAME,
     LOGIND_DBUS_PATH,
     LOGIND_MANAGER_IFACE,
@@ -31,6 +32,7 @@ from freezer_core import (
     StateStore,
     default_config_path,
     default_state_path,
+    extract_blocking_logind_inhibitors,
     is_freezable_app_unit_type,
     load_config,
     query_unix_sockets_netlink,
@@ -328,7 +330,7 @@ def _default_probe_inhibitors() -> tuple[bool, bool, int]:
         import gi
 
         gi.require_version("Gio", "2.0")
-        from gi.repository import Gio
+        from gi.repository import Gio, GLib
 
         try:
             sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
@@ -343,25 +345,47 @@ def _default_probe_inhibitors() -> tuple[bool, bool, int]:
                 1500,
                 None,
             )
-            count += len(res.unpack()[0])
+            count += len(extract_blocking_logind_inhibitors(res.unpack()[0]))
             logind_ok = True
         except Exception:
             pass
 
         try:
             sess_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-            res = sess_bus.call_sync(
-                POWERDEVIL_DBUS_NAME,
-                POWERDEVIL_POLICY_PATH,
-                POWERDEVIL_POLICY_IFACE,
-                "ListInhibitions",
-                None,
-                None,
-                Gio.DBusCallFlags.NONE,
-                1500,
-                None,
-            )
-            count += len(res.unpack()[0])
+            pd_items: list[Any] | None = None
+            try:
+                res = sess_bus.call_sync(
+                    POWERDEVIL_DBUS_NAME,
+                    POWERDEVIL_POLICY_PATH,
+                    DBUS_PROPERTIES_IFACE,
+                    "Get",
+                    GLib.Variant("(ss)", (POWERDEVIL_POLICY_IFACE, "ActiveInhibitions")),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                )
+                raw = res.unpack()[0]
+                if hasattr(raw, "unpack"):
+                    raw = raw.unpack()
+                if isinstance(raw, (list, tuple)):
+                    pd_items = list(raw)
+            except Exception:
+                pd_items = None
+            if pd_items is None:
+                res = sess_bus.call_sync(
+                    POWERDEVIL_DBUS_NAME,
+                    POWERDEVIL_POLICY_PATH,
+                    POWERDEVIL_POLICY_IFACE,
+                    "ListInhibitions",
+                    None,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                )
+                pd_items = list(res.unpack()[0])
+            count += len(pd_items)
             powerdevil_ok = True
         except Exception:
             pass
@@ -1144,14 +1168,33 @@ def run_doctor(
             )
 
     logind_ok, powerdevil_ok, inh_count = (probe_inhibitors or _default_probe_inhibitors)()
-    if logind_ok or powerdevil_ok:
-        srcs = [n for n, ok in (("logind", logind_ok), ("PowerDevil", powerdevil_ok)) if ok]
+    if logind_ok and powerdevil_ok:
         checks.append(
             DoctorCheck(
                 cat_grd,
                 "Desktop inhibitor guard",
                 "ok",
-                f"{' + '.join(srcs)} reachable ({inh_count} active inhibition(s))",
+                f"logind + PowerDevil reachable ({inh_count} active inhibition(s))",
+            )
+        )
+    elif logind_ok:
+        checks.append(
+            DoctorCheck(
+                cat_grd,
+                "Desktop inhibitor guard",
+                "warn",
+                f"logind reachable ({inh_count} active inhibition(s)), but KDE PowerDevil unreachable",
+                "Ensure plasma-powerdevil.service is running so desktop screen/video inhibitions are detected.",
+            )
+        )
+    elif powerdevil_ok:
+        checks.append(
+            DoctorCheck(
+                cat_grd,
+                "Desktop inhibitor guard",
+                "warn",
+                f"PowerDevil reachable ({inh_count} active inhibition(s)), but systemd-logind unreachable",
+                "Ensure system D-Bus / systemd-logind is reachable for blocking inhibitor locks.",
             )
         )
     else:

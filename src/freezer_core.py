@@ -1092,6 +1092,7 @@ class UnitActivitySnapshot:
     write_bytes: int
     read_bytes: int
     active_download_files: tuple[str, ...] = ()
+    io_unreadable_pids: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1267,7 +1268,7 @@ class LinuxFuseMountInspector:
     def __init__(
         self,
         backend: SystemdBackend,
-        max_fds_per_pid: int = 512,
+        max_fds_per_pid: int | None = None,
         cgroup_root: Path = Path("/sys/fs/cgroup"),
         proc_root: Path = Path("/proc"),
     ) -> None:
@@ -1302,7 +1303,7 @@ class LinuxFuseMountInspector:
             try:
                 with os.scandir(fd_dir) as entries:
                     for idx, entry in enumerate(entries):
-                        if idx >= self.max_fds_per_pid:
+                        if self.max_fds_per_pid is not None and idx >= self.max_fds_per_pid:
                             break
                         try:
                             target = os.readlink(entry.path)
@@ -2110,21 +2111,32 @@ class PipeWireAudioInspector:
 class LinuxActivityInspector:
     """Read-only cgroup v2 CPU, /proc/<pid>/io, and open download file inspector."""
 
-    def __init__(self, backend: SystemdBackend, max_fds_per_pid: int = 512) -> None:
+    def __init__(
+        self,
+        backend: SystemdBackend,
+        max_fds_per_pid: int | None = None,
+        cgroup_root: Path = Path("/sys/fs/cgroup"),
+        proc_root: Path = Path("/proc"),
+    ) -> None:
         self.backend = backend
         self.max_fds_per_pid = max_fds_per_pid
+        self.cgroup_root = cgroup_root
+        self.proc_root = proc_root
+        self._logged_eacces_units: set[str] = set()
 
     def snapshot_unit(self, unit_name: str) -> UnitActivitySnapshot | None:
         cg_rel = self.backend.get_control_group(unit_name)
         if not cg_rel:
             return None
-        cg_dir = Path("/sys/fs/cgroup") / cg_rel.lstrip("/")
+        cg_dir = self.cgroup_root / cg_rel.lstrip("/")
         if not cg_dir.is_dir():
             return None
 
         cpu_usec = 0
+        sample_ts = time.monotonic()
         try:
             cpu_usec = parse_cpu_stat_usec((cg_dir / "cpu.stat").read_text(encoding="utf-8"))
+            sample_ts = time.monotonic()
         except OSError:
             pass
 
@@ -2143,40 +2155,57 @@ class LinuxActivityInspector:
 
         total_read = 0
         total_write = 0
+        io_unreadable_pids = 0
+        fd_unreadable_pids = 0
         downloads: list[str] = []
 
         for pid in pids:
             try:
                 r_bytes, w_bytes = parse_proc_io_bytes(
-                    Path(f"/proc/{pid}/io").read_text(encoding="utf-8")
+                    (self.proc_root / str(pid) / "io").read_text(encoding="utf-8")
                 )
                 total_read += r_bytes
                 total_write += w_bytes
+            except PermissionError:
+                io_unreadable_pids += 1
             except OSError:
                 pass
 
             if not downloads:
-                fd_dir = Path(f"/proc/{pid}/fd")
+                fd_dir = self.proc_root / str(pid) / "fd"
                 try:
-                    for idx, entry in enumerate(os.scandir(fd_dir)):
-                        if idx >= self.max_fds_per_pid:
-                            break
-                        try:
-                            target = os.readlink(entry.path)
-                        except OSError:
-                            continue
-                        if is_active_download_path(target):
-                            downloads.append(os.path.basename(target))
-                            break
+                    with os.scandir(fd_dir) as entries:
+                        for idx, entry in enumerate(entries):
+                            if self.max_fds_per_pid is not None and idx >= self.max_fds_per_pid:
+                                break
+                            try:
+                                target = os.readlink(entry.path)
+                            except OSError:
+                                continue
+                            if is_active_download_path(target):
+                                downloads.append(os.path.basename(target))
+                                break
+                except PermissionError:
+                    fd_unreadable_pids += 1
                 except OSError:
                     pass
 
+        if (io_unreadable_pids > 0 or fd_unreadable_pids > 0) and unit_name not in self._logged_eacces_units:
+            self._logged_eacces_units.add(unit_name)
+            LOGGER.debug(
+                "Activity inspector encountered EACCES/unreadable proc entries for %s (io_unreadable=%d, fd_unreadable=%d)",
+                unit_name,
+                io_unreadable_pids,
+                fd_unreadable_pids,
+            )
+
         return UnitActivitySnapshot(
-            timestamp=time.monotonic(),
+            timestamp=sample_ts,
             cpu_usec=cpu_usec,
             write_bytes=total_write,
             read_bytes=total_read,
             active_download_files=tuple(downloads),
+            io_unreadable_pids=io_unreadable_pids,
         )
 
 
@@ -3305,6 +3334,8 @@ class FreezerController:
                 int(cooldown),
             )
             thawed = self._thaw_unit(unit, reason=f"ipc_wake:{reason}")
+            if thawed:
+                self._capture_activity_baseline(unit)
             if thawed and not self.paused and not self._is_focused_unit(unit):
                 cls = self._resolve_unit_class(unit)
                 unit_mode = self._effective_unit_mode(unit, cls)
@@ -3341,6 +3372,8 @@ class FreezerController:
                 int(LAUNCH_WAKE_COOLDOWN_SECONDS),
             )
             thawed = self._thaw_unit(unit, reason=f"launch_wake:{cleaned_reason}")
+            if thawed:
+                self._capture_activity_baseline(unit)
             if thawed and not self.paused and not self._is_focused_unit(unit):
                 cls = self._resolve_unit_class(unit)
                 unit_mode = self._effective_unit_mode(unit, cls)
@@ -4012,6 +4045,21 @@ class FreezerController:
         if eff.skip_if_busy:
             before = self._activity_baselines.get(unit_name)
             after = self.activity_inspector.snapshot_unit(unit_name)
+            if after is not None:
+                if after.active_download_files:
+                    return self._postpone_unit(
+                        unit_name,
+                        resource_class,
+                        f"active download ({after.active_download_files[0]})",
+                        fresh_snapshot=after,
+                    )
+                if before is None or (after.timestamp - before.timestamp) < 0.25:
+                    return self._postpone_unit(
+                        unit_name,
+                        resource_class,
+                        "collecting activity baseline",
+                        fresh_snapshot=after,
+                    )
             busy_reason = evaluate_activity_busy(
                 before,
                 after,

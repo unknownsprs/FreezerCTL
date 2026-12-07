@@ -1616,5 +1616,143 @@ class TestPhase3AudioGuard(unittest.TestCase):
                 time.sleep(0.01)
             self.assertIn(7777, nb_insp._cached_pids)
 
+
+class TestPhase3BusyGuard(unittest.TestCase):
+    def test_wake_paths_capture_activity_baseline_before_refreeze(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            be = FakeSystemdBackend()
+            u_scope = "app-discord-101.scope"
+            be.register_app(101, u_scope)
+            be.register_app(200, "app-kitty-200.scope")
+            act = FakeActivityInspector()
+            act.queue_snapshots(
+                u_scope,
+                [
+                    UnitActivitySnapshot(timestamp=10.0, cpu_usec=100, read_bytes=0, write_bytes=0),
+                    UnitActivitySnapshot(timestamp=20.0, cpu_usec=200, read_bytes=0, write_bytes=0),
+                ],
+            )
+            sched = FakeScheduler()
+            ctrl = FreezerController(
+                config=Config(
+                    allowlist=("discord",),
+                    trigger_mode="unfocused",
+                    debounce_seconds=10,
+                    skip_if_playing_audio=False,
+                    skip_if_busy=True,
+                    skip_if_inhibited=False,
+                    skip_tray_only_apps=False,
+                    dry_run=False,
+                ),
+                backend=be,
+                audio_inspector=FakeAudioInspector(),
+                state_store=StateStore(Path(tmp) / "state"),
+                scheduler=sched,
+                activity_inspector=act,
+            )
+            ctrl.on_focus_changed(200, "kitty", False)
+            # 1. on_ipc_wake captures baseline immediately after thaw
+            ctrl.frozen_units.add(u_scope)
+            be.freezer_state[u_scope] = "frozen"
+            ctrl._activity_baselines.clear()
+            self.assertTrue(ctrl.on_ipc_wake(u_scope, "dbus:test"))
+            self.assertIn(u_scope, ctrl._activity_baselines)
+
+            # 2. on_app_launch_wake captures baseline immediately after thaw
+            ctrl.frozen_units.add(u_scope)
+            be.freezer_state[u_scope] = "frozen"
+            ctrl._activity_baselines.clear()
+            self.assertTrue(ctrl.on_app_launch_wake(u_scope, "new_instance"))
+            self.assertIn(u_scope, ctrl._activity_baselines)
+
+    def test_freeze_now_and_zero_debounce_do_not_fail_open_without_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            be = FakeSystemdBackend()
+            u_scope = "app-discord-101.scope"
+            be.register_app(101, u_scope)
+            be.register_app(200, "app-kitty-200.scope")
+            act = FakeActivityInspector()
+            act.queue_snapshots(
+                u_scope,
+                [
+                    # First snapshot (baseline missing on freeze_now)
+                    UnitActivitySnapshot(timestamp=100.0, cpu_usec=0, read_bytes=0, write_bytes=0),
+                    # Second snapshot shows high CPU -> must postpone as busy, NOT freeze!
+                    UnitActivitySnapshot(timestamp=105.0, cpu_usec=4_500_000, read_bytes=0, write_bytes=0),
+                ],
+            )
+            sched = FakeScheduler()
+            ctrl = FreezerController(
+                config=Config(
+                    allowlist=("discord",),
+                    trigger_mode="unfocused",
+                    debounce_seconds=0,
+                    skip_if_playing_audio=False,
+                    skip_if_busy=True,
+                    skip_if_inhibited=False,
+                    skip_tray_only_apps=False,
+                    dry_run=False,
+                ),
+                backend=be,
+                audio_inspector=FakeAudioInspector(),
+                state_store=StateStore(Path(tmp) / "state"),
+                scheduler=sched,
+                activity_inspector=act,
+            )
+            ctrl.focused_pid = 200
+            ctrl.focused_unit = "app-kitty-200.scope"
+            ctrl.focused_units = {"app-kitty-200.scope"}
+            ctrl.focused_class = "kitty"
+            ctrl._has_focus_event = True
+
+            res = ctrl.freeze_now()
+            self.assertEqual(res["frozen"], [])
+            self.assertIn(u_scope, res["postponed"])
+            self.assertIn("baseline", res["postponed"][u_scope].lower())
+            self.assertIn(u_scope, ctrl._activity_baselines)
+
+            # On retry timer, second snapshot shows 90% CPU -> still postponed!
+            sched.advance(10)
+            self.assertNotIn(u_scope, ctrl.frozen_units)
+            self.assertIn("CPU", ctrl.postponed_units.get(u_scope, ""))
+
+    def test_activity_inspector_tracks_eacces_and_has_no_512_fd_cap(self) -> None:
+        from unittest import mock
+        from freezer_core import LinuxActivityInspector, LinuxFuseMountInspector
+
+        be = FakeSystemdBackend()
+        act_insp = LinuxActivityInspector(be)
+        fuse_insp = LinuxFuseMountInspector(be)
+        self.assertIsNone(act_insp.max_fds_per_pid)
+        self.assertIsNone(fuse_insp.max_fds_per_pid)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cg_root = Path(tmp) / "cgroup"
+            cg_dir = cg_root / "app-discord-101.scope"
+            cg_dir.mkdir(parents=True)
+            (cg_dir / "cpu.stat").write_text("usage_usec 12345\n", encoding="utf-8")
+            (cg_dir / "cgroup.procs").write_text("999999\n", encoding="utf-8")
+            be.get_control_group = lambda _u: "/app-discord-101.scope"  # type: ignore[method-assign]
+
+            act_insp = LinuxActivityInspector(be, cgroup_root=cg_root)
+            orig_read_text = Path.read_text
+
+            def fake_read_text(path_obj: Path, *args: Any, **kwargs: Any) -> str:
+                if str(path_obj) == "/proc/999999/io":
+                    raise PermissionError(13, "Permission denied", str(path_obj))
+                return orig_read_text(path_obj, *args, **kwargs)
+
+            with (
+                mock.patch.object(Path, "read_text", autospec=True, side_effect=fake_read_text),
+                mock.patch("freezer_core.os.scandir", side_effect=PermissionError(13, "Permission denied")),
+                self.assertLogs("freezerctl", level="DEBUG") as cm,
+            ):
+                snap = act_insp.snapshot_unit("app-discord-101.scope")
+
+            self.assertIsNotNone(snap)
+            assert snap is not None
+            self.assertGreater(snap.io_unreadable_pids, 0)
+            self.assertTrue(any("unreadable" in line.lower() or "eacces" in line.lower() or "permission" in line.lower() for line in cm.output))
+
 if __name__ == "__main__":
     unittest.main()

@@ -1949,5 +1949,32 @@ class TestReviewFixes(unittest.TestCase):
             resolver = fi.IconResolver(icon_roots=[icon_root], pixmap_dirs=[], active_theme="breeze")
             self.assertIsNone(resolver.resolve(str(link_png)))
 
+    def test_review_status_cache_invalidate_works_at_low_monotonic_uptime(self) -> None:
+        import freezer_tui
+
+        calls = 0
+
+        def fake_fetch() -> dict[str, object]:
+            nonlocal calls
+            calls += 1
+            return {"count": calls}
+
+        cache = freezer_tui._StatusCache(fake_fetch, ttl=60.0)
+        with mock.patch.object(freezer_tui.time, "monotonic", return_value=10.0):
+            first = cache.get()
+            self.assertEqual(first, {"count": 1})
+            self.assertEqual(calls, 1)
+
+            # Still within TTL -> cached
+            self.assertEqual(cache.get(), {"count": 1})
+            self.assertEqual(calls, 1)
+
+            # Invalidate must force a fresh fetch even when uptime (10s) < ttl (60s)
+            cache.invalidate()
+            second = cache.get()
+            self.assertEqual(second, {"count": 2})
+            self.assertEqual(calls, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

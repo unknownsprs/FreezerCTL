@@ -811,6 +811,7 @@ class _StatusCache:
         return self._data
 
     def invalidate(self) -> None:
+        self._data = None
         self._fetched_at = 0.0
 
 

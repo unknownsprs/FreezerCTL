@@ -1499,5 +1499,325 @@ class TestTask5TuiConfigAndUiFixes(unittest.TestCase):
             )
         self.assertEqual(fake_scr2.erase.call_count, 1)
 
+
+class TestTask6MonitorIconsAndDoctorFixes(unittest.TestCase):
+    def test_f14_resource_monitor_uses_cached_status_on_navigation_and_2s_timeout(self) -> None:
+        from freezer_icons import TerminalCapabilities
+        from freezer_monitor import run_resource_monitor_view
+        from freezer_tui import _StatusCache, _Toast, compute_scroll_window
+
+        fetch_calls = 0
+
+        def fake_fetch():
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return {
+                "daemon_running": True,
+                "active_profile": "default",
+                "power": {"source": "desktop"},
+                "monitor": {
+                    "enabled": True,
+                    "cpu_hz": 3e9,
+                    "summary": {},
+                    "history": {"active_cpu": [1.0], "saved_cpu": [0.0]},
+                    "units": [
+                        {"unit": "app-firefox-1.scope", "resource_class": "firefox", "state": "active", "cpu_percent": 2.0, "mem_bytes": 1024},
+                        {"unit": "app-kitty-2.scope", "resource_class": "kitty", "state": "active", "cpu_percent": 1.0, "mem_bytes": 512},
+                    ],
+                },
+            }
+
+        status_cache = _StatusCache(fake_fetch, ttl=60.0)
+        fake_scr = mock.MagicMock()
+        fake_scr.getmaxyx.return_value = (30, 110)
+        # Nav keys ('j', 'k', 's', Tab) should NOT force D-Bus fetch; '-1' timeout SHOULD refresh once; 'q' exits
+        fake_scr.getch.side_effect = [ord("j"), ord("k"), ord("s"), 9, -1, ord("q")]
+        theme = mock.MagicMock()
+        for attr in ("badge_ice", "badge_accent", "border", "warn", "dim", "ice", "ok", "err", "accent", "selected", "footer"):
+            setattr(theme, attr, 0)
+        theme.spec = mock.MagicMock()
+        theme.spec.btop_heat = (1, 2, 3, 4, 5)
+        theme.spec.btop_frost = (1, 2, 3, 4, 5)
+        theme.spec.use_ansi16 = False
+        caps = TerminalCapabilities(protocol="none", unicode=False)
+
+        with mock.patch("freezer_monitor._BtopPalette") as pal_cls:
+            pal = mock.MagicMock()
+            pal.heat = [0, 0, 0, 0, 0]
+            pal.frost = [0, 0, 0, 0, 0]
+            pal.pick_gradient.return_value = 0
+            pal.mem_frozen = 0
+            pal.mem_swap = 0
+            pal.mem_reclaimed = 0
+            pal_cls.return_value = pal
+
+            run_resource_monitor_view(
+                fake_scr,
+                cfg_path=Path("/tmp/nonexistent.toml"),
+                theme=theme,
+                caps=caps,
+                renderer=mock.MagicMock(),
+                desktop_map={},
+                status_cache=status_cache,
+                do_thaw_unit=lambda u: (True, "ok"),
+                do_freeze_now=lambda: (True, "ok"),
+                do_reset_stats=lambda: (True, "ok"),
+                do_enable_monitor=lambda: (True, "ok"),
+                safe_addstr=lambda *a, **k: None,
+                display_width=len,
+                format_friendly_app_name=lambda c, m: c,
+                compute_scroll_window=compute_scroll_window,
+                draw_scrollbar=lambda *a, **k: None,
+                draw_footer=lambda *a, **k: None,
+                toast_cls=_Toast,
+            )
+
+        # 1 initial fetch + 1 timeout (-1) refresh = 2 fetches total (NOT 6!)
+        self.assertEqual(fetch_calls, 2)
+        timeout_args = [call.args[0] for call in fake_scr.timeout.call_args_list]
+        self.assertIn(2000, timeout_args)
+
+    def test_f17_f19_icon_resolver_scandir_index_and_path_hardening(self) -> None:
+        import freezer_icons as fi
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            icon_root = root / "icons"
+            apps_dir = icon_root / "breeze" / "64x64" / "apps"
+            apps_dir.mkdir(parents=True)
+            valid_png = apps_dir / "firefox.png"
+            valid_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+            # Untrusted outside file (e.g. simulating /etc/passwd or arbitrary file)
+            secret_file = root / "secret.png"
+            secret_file.write_bytes(b"secret-data-not-png")
+            non_img = apps_dir / "notes.txt"
+            non_img.write_text("hello", encoding="utf-8")
+
+            # Malicious kdeglobals Theme with path traversal
+            kdeglobals = root / "kdeglobals"
+            kdeglobals.write_text("[Icons]\nTheme=../../etc\n", encoding="utf-8")
+            self.assertEqual(fi.read_active_kde_icon_theme(kdeglobals), "breeze-dark")
+
+            resolver = fi.IconResolver(icon_roots=[icon_root], pixmap_dirs=[], active_theme="breeze")
+            # Valid icon resolves cleanly
+            self.assertEqual(resolver.resolve("firefox"), valid_png)
+            # Path traversal in relative name must be rejected
+            self.assertIsNone(resolver.resolve("../../../secret"))
+            self.assertIsNone(resolver.resolve("a/b/firefox"))
+            self.assertIsNone(resolver.resolve("firefox\x00.png"))
+            # Absolute path outside trusted roots must be rejected
+            self.assertIsNone(resolver.resolve(str(secret_file)))
+            # Absolute path inside trusted root with disallowed extension must be rejected
+            self.assertIsNone(resolver.resolve(str(non_img)))
+            # Absolute path inside trusted root with valid extension is allowed
+            self.assertEqual(resolver.resolve(str(valid_png)), valid_png)
+
+            # F17: Index is built once; subsequent misses do NOT walk the filesystem
+            self.assertIsNotNone(resolver._index)
+            with mock.patch("os.scandir", side_effect=AssertionError("should not re-walk")):
+                self.assertIsNone(resolver.resolve("totally-missing-app-1"))
+                self.assertIsNone(resolver.resolve("totally-missing-app-2"))
+
+            # F19: Corrupt .png must NOT return raw bytes when Pillow is installed
+            try:
+                import PIL.Image  # noqa: F401
+                has_pil = True
+            except ImportError:
+                has_pil = False
+            if has_pil:
+                corrupt_png = apps_dir / "corrupt.png"
+                corrupt_png.write_bytes(b"not actually a png file")
+                self.assertIsNone(fi._rasterize_icon_to_png(corrupt_png))
+
+            # F19: ImageMagick SVG invocation must pass explicit svg: prefix
+            svg_file = apps_dir / "vector.svg"
+            svg_file.write_text("<svg></svg>", encoding="utf-8")
+            magick_cmds: list[list[str]] = []
+
+            def fake_subproc(cmd, **kwargs):
+                magick_cmds.append(list(cmd))
+                return mock.Mock(stdout=b"", returncode=0)
+
+            fi._WHICH_CACHE.clear()
+            with (
+                mock.patch.object(
+                    fi.shutil,
+                    "which",
+                    side_effect=lambda name: "/usr/bin/magick" if name == "magick" else None,
+                ),
+                mock.patch.object(fi.subprocess, "run", side_effect=fake_subproc),
+            ):
+                fi._rasterize_icon_to_png(svg_file)
+            self.assertEqual(len(magick_cmds), 1)
+            self.assertTrue(
+                any(arg.startswith("svg:") for arg in magick_cmds[0]),
+                f"Expected explicit svg: coder prefix in {magick_cmds[0]}",
+            )
+
+    def test_f18_sixel_imagemagick_fallback_is_cached_and_wrapped_with_sync_and_clear(self) -> None:
+        import freezer_icons as fi
+
+        fake_sixel = b"\x1bP0;1;0q#0!4~\x1b\\"
+        written: list[bytes] = []
+        subproc_calls = 0
+
+        def fake_subproc(cmd, **kwargs):
+            nonlocal subproc_calls
+            subproc_calls += 1
+            return mock.Mock(stdout=fake_sixel, returncode=0)
+
+        fi._WHICH_CACHE.clear()
+        renderer = fi.TerminalImageRenderer(
+            fi.TerminalCapabilities(protocol="sixel", truecolor=True),
+            resolver=fi.IconResolver(icon_roots=[], pixmap_dirs=[]),
+        )
+        renderer._lru_put(renderer._png_cache, "app-demo", (b"\x89PNG\r\n\x1a\nfake", 64, 64), 64)
+
+        with (
+            mock.patch.object(fi, "_fit_png_to_pixel_box", return_value=None),
+            mock.patch.object(fi, "_encode_sixel_pillow", return_value=None),
+            mock.patch.object(
+                fi.shutil,
+                "which",
+                side_effect=lambda name: "/usr/bin/magick" if name == "magick" else None,
+            ),
+            mock.patch.object(fi.subprocess, "run", side_effect=fake_subproc),
+            mock.patch.object(fi, "_write_all_stdout", side_effect=lambda d: (written.append(d) or True)),
+        ):
+            ok1 = renderer.draw_icon("app-demo", box_row=2, box_col=4, max_cols=8, max_rows=3, slot_id=1)
+            ok2 = renderer.draw_icon("app-demo", box_row=2, box_col=4, max_cols=8, max_rows=3, slot_id=1)
+
+        self.assertTrue(ok1)
+        self.assertTrue(ok2)
+        # ImageMagick ran ONCE; second draw hit _sixel_raw_cache!
+        self.assertEqual(subproc_calls, 1)
+        # Output includes DEC 2026 sync output and DECERA clear rect!
+        self.assertIn(b"\x1b[?2026h", written[0])
+        self.assertIn(b"$z", written[0])
+        self.assertIn(fake_sixel, written[0])
+
+    def test_f21_f27_f30_doctor_hardening_and_batching(self) -> None:
+        from freezer_doctor import find_frozen_systemd_app_units, run_doctor
+        from freezer_icons import TerminalCapabilities
+
+        # 1) F21-doctor: systemctl show fallback inserts "--" before unit candidates
+        seen_cmds: list[list[str]] = []
+
+        class BrokenBE:
+            def list_app_units(self, **kwargs):
+                raise RuntimeError("dbus down")
+
+        def fake_runner(cmd: list[str]):
+            seen_cmds.append(list(cmd))
+            if "list-units" in cmd:
+                return 0, "app-firefox-1.scope loaded active running Firefox\n", ""
+            return 0, "Id=app-firefox-1.scope\nFreezerState=frozen\n", ""
+
+        res = find_frozen_systemd_app_units(BrokenBE(), run_cmd=fake_runner)
+        self.assertEqual(res, ["app-firefox-1.scope"])
+        show_cmd = [c for c in seen_cmds if "show" in c][0]
+        self.assertIn("--", show_cmd)
+        self.assertEqual(show_cmd.index("--") + 1, show_cmd.index("app-firefox-1.scope"))
+
+        # 2) F30-doctor (1): find_frozen_systemd_app_units uses list_app_units_with_paths + get_freezer_state_by_path
+        class FastBackend:
+            def __init__(self) -> None:
+                self.by_path_calls: list[str] = []
+
+            def list_app_units_with_paths(self, *, raise_on_error: bool = False):
+                return [
+                    ("app-firefox-1.scope", "/org/freedesktop/systemd1/unit/firefox"),
+                    ("app-kitty-2.scope", "/org/freedesktop/systemd1/unit/kitty"),
+                ]
+
+            def get_freezer_state_by_path(self, path: str) -> str:
+                self.by_path_calls.append(path)
+                return "frozen" if "firefox" in path else "running"
+
+            def get_freezer_state(self, unit: str) -> str:
+                raise AssertionError("Should use get_freezer_state_by_path instead of GetUnit + get_freezer_state")
+
+        fast_be = FastBackend()
+        self.assertEqual(find_frozen_systemd_app_units(fast_be), ["app-firefox-1.scope"])
+        self.assertEqual(len(fast_be.by_path_calls), 2)
+
+        # 3) F27-doctor + F30-doctor (2):
+        #    - list_running_scopes(raise_on_error=True) surfaces D-Bus errors as FAIL
+        #    - systemctl --user show queries ActiveState + UnitFileState + NRestarts + Result in ONE call
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cg = root / "cgroup.controllers"
+            cg.write_text("cpu memory\n", encoding="utf-8")
+            svc = root / "freezerctl.service"
+            svc.write_text("[Unit]\n", encoding="utf-8")
+            kwinrc = root / "kwinrc"
+            kwinrc.write_text("[Plugins]\nfreezerctlEnabled=true\n", encoding="utf-8")
+            cfg = root / "config.toml"
+            cfg.write_text('allowlist = ["firefox"]\n', encoding="utf-8")
+
+            class RaisingScopesBackend:
+                def list_running_scopes(self, *, raise_on_error: bool = False):
+                    if raise_on_error:
+                        raise RuntimeError("systemd user bus unreachable")
+                    return []
+
+            systemctl_calls: list[list[str]] = []
+
+            def single_show_cmd(cmd: list[str]):
+                if cmd[:2] == ["systemctl", "--user"]:
+                    systemctl_calls.append(list(cmd))
+                    if cmd[2] == "show":
+                        return (
+                            0,
+                            "ActiveState=active\nUnitFileState=enabled\nNRestarts=0\nResult=success",
+                            "",
+                        )
+                if cmd[:3] == ["kpackagetool6", "--type", "KWin/Script"]:
+                    return 0, "freezerctl", ""
+                return 0, "", ""
+
+            report = run_doctor(
+                cfg_path=cfg,
+                state_file=root / "state",
+                probe_tty=False,
+                detected_caps=TerminalCapabilities(protocol="none", unicode=False),
+                env={"XDG_SESSION_TYPE": "wayland", "KDE_SESSION_VERSION": "6", "PATH": "/usr/bin"},
+                cgroup_controllers_path=cg,
+                service_unit_path=svc,
+                kwinrc_path=kwinrc,
+                which=lambda n: f"/usr/bin/{n}",
+                run_cmd=single_show_cmd,
+                probe_gi=lambda: (True, "3.50"),
+                probe_pillow=lambda: (True, "11.0"),
+                fetch_daemon_status=lambda: {"paused": False, "dry_run": False, "frozen_units": []},
+                systemd_backend=RaisingScopesBackend(),
+                find_frozen_units=lambda: [],
+                probe_tray=lambda: (True, 1, "ok"),
+                probe_netlink=lambda: {1: (0, 0, "/tmp/x")},
+                probe_become_monitor=lambda: (True, "ok"),
+                probe_inhibitors=lambda: (True, True, 0),
+            )
+            by_name = {c.name: c for c in report.checks}
+            self.assertEqual(by_name["systemd user freezer"].status, "fail")
+            self.assertEqual(by_name["systemd user service"].status, "ok")
+            # Only ONE systemctl --user call for service status (not 3!)
+            self.assertEqual(len(systemctl_calls), 1)
+            self.assertEqual(systemctl_calls[0][:3], ["systemctl", "--user", "show"])
+
+    def test_f22_doctor_wait_for_daemon_ready_polls_until_available(self) -> None:
+        from freezer_tui import _wait_for_daemon_ready
+
+        attempts = 0
+
+        def probe():
+            nonlocal attempts
+            attempts += 1
+            return {"daemon_running": True} if attempts >= 3 else None
+
+        ready = _wait_for_daemon_ready(probe, timeout=1.0, interval=0.001)
+        self.assertTrue(ready)
+        self.assertEqual(attempts, 3)
+
 if __name__ == "__main__":
     unittest.main()

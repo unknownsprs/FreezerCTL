@@ -27,6 +27,7 @@ from freezer_core import (
 )
 from freezer_doctor import (
     DoctorReport,
+    _default_daemon_status,
     reload_kwin_script_action,
     restart_daemon_action,
     run_doctor,
@@ -2904,6 +2905,26 @@ def _build_doctor_display_rows(
     return rows
 
 
+def _wait_for_daemon_ready(
+    probe_fn: Callable[[], dict[str, Any] | None],
+    *,
+    timeout: float = 1.5,
+    interval: float = 0.1,
+) -> bool:
+    """Poll daemon D-Bus readiness briefly after a systemd restart."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        try:
+            if probe_fn() is not None:
+                return True
+        except Exception:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(max(0.0, interval), remaining))
+
+
 def _run_doctor_view(
     stdscr: Any,
     *,
@@ -3097,6 +3118,8 @@ def _run_doctor_view(
             toast.show("System Doctor refreshed.", "info")
         elif ch in (ord("s"), ord("S")):
             ok, msg = restart_daemon_action()
+            if ok:
+                _wait_for_daemon_ready(_default_daemon_status, timeout=1.5, interval=0.1)
             status_cache.invalidate()
             report, elapsed_ms = _execute_doctor()
             toast.show(msg, "ok" if ok else "err")

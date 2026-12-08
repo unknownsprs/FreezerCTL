@@ -275,8 +275,8 @@ def run_resource_monitor_view(
     status_cache.invalidate()
 
     while True:
-        stdscr.timeout(1000)
-        status = status_cache.get(force=True)
+        stdscr.timeout(2000)
+        status = status_cache.get()
         mon = status.get("monitor") or {}
         mon_enabled = bool(mon.get("enabled"))
         summary = mon.get("summary") or {}
@@ -294,7 +294,7 @@ def run_resource_monitor_view(
         cpu_ghz = float(mon.get("cpu_hz") or 2.5e9) / 1e9
         hdr_left = f" FreezerCTL — Live Resource Monitor  │  profile: {prof} ({pwr_tag}) "
         safe_addstr(stdscr, 0, 0, hdr_left.ljust(max(0, max_x - 1)), theme.badge_ice)
-        hdr_right = f" {cpu_ghz:.2f} GHz │ 1s "
+        hdr_right = f" {cpu_ghz:.2f} GHz │ 2s "
         if max_x > display_width(hdr_left) + display_width(hdr_right) + 2:
             safe_addstr(
                 stdscr,
@@ -354,7 +354,10 @@ def run_resource_monitor_view(
             )
             stdscr.refresh()
             ch = stdscr.getch()
-            if ch in (-1, curses.KEY_RESIZE):
+            if ch == -1:
+                status_cache.invalidate()
+                continue
+            if ch == curses.KEY_RESIZE:
                 continue
             if ch in (ord("q"), ord("Q"), 27, curses.KEY_BACKSPACE, 127, 8):
                 return
@@ -753,6 +756,7 @@ def run_resource_monitor_view(
 
         ch = stdscr.getch()
         if ch == -1:
+            status_cache.invalidate()
             continue
         if ch == curses.KEY_RESIZE:
             continue

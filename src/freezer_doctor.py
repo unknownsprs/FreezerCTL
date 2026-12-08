@@ -196,21 +196,40 @@ def find_frozen_systemd_app_units(
     frozen: list[str] = []
     try:
         be = backend if backend is not None else GioSystemdBackend()
-        if hasattr(be, "list_app_units"):
+        if hasattr(be, "list_app_units_with_paths") and hasattr(be, "get_freezer_state_by_path"):
             try:
-                units = list(be.list_app_units(raise_on_error=True))
+                unit_paths = list(be.list_app_units_with_paths(raise_on_error=True))
             except TypeError:
-                units = list(be.list_app_units())
+                unit_paths = list(be.list_app_units_with_paths())
+            for unit, obj_path in unit_paths:
+                if not is_freezable_app_unit_type(unit):
+                    continue
+                try:
+                    state = (
+                        be.get_freezer_state_by_path(obj_path)
+                        if obj_path
+                        else be.get_freezer_state(unit)
+                    )
+                    if str(state).strip().lower() in _FROZEN_SYSTEMD_STATES:
+                        frozen.append(unit)
+                except Exception:
+                    continue
         else:
-            units = list(be.list_running_scopes())
-        for unit in units:
-            if not is_freezable_app_unit_type(unit):
-                continue
-            try:
-                if str(be.get_freezer_state(unit)).strip().lower() in _FROZEN_SYSTEMD_STATES:
-                    frozen.append(unit)
-            except Exception:
-                continue
+            if hasattr(be, "list_app_units"):
+                try:
+                    units = list(be.list_app_units(raise_on_error=True))
+                except TypeError:
+                    units = list(be.list_app_units())
+            else:
+                units = list(be.list_running_scopes())
+            for unit in units:
+                if not is_freezable_app_unit_type(unit):
+                    continue
+                try:
+                    if str(be.get_freezer_state(unit)).strip().lower() in _FROZEN_SYSTEMD_STATES:
+                        frozen.append(unit)
+                except Exception:
+                    continue
         return sorted(set(frozen))
     except Exception:
         pass
@@ -243,7 +262,7 @@ def find_frozen_systemd_app_units(
         return []
 
     rc2, out2, _ = runner(
-        ["systemctl", "--user", "show", "-p", "Id", "-p", "FreezerState", *candidates]
+        ["systemctl", "--user", "show", "-p", "Id", "-p", "FreezerState", "--", *candidates]
     )
     if rc2 != 0 or not out2:
         return []
@@ -645,7 +664,10 @@ def run_doctor(
             )
     if be_instance is not None:
         try:
-            scopes = list(be_instance.list_running_scopes())
+            try:
+                scopes = list(be_instance.list_running_scopes(raise_on_error=True))
+            except TypeError:
+                scopes = list(be_instance.list_running_scopes())
             can_freeze_sample: bool | None = None
             sample_unit = ""
             for unit in scopes[:8]:
@@ -901,16 +923,33 @@ def run_doctor(
             )
         )
     else:
-        rc_act, out_act, _ = runner(["systemctl", "--user", "is-active", SERVICE_NAME])
-        rc_en, out_en, _ = runner(["systemctl", "--user", "is-enabled", SERVICE_NAME])
         rc_show, out_show, _ = runner(
-            ["systemctl", "--user", "show", SERVICE_NAME, "-p", "NRestarts", "-p", "Result"]
+            [
+                "systemctl",
+                "--user",
+                "show",
+                SERVICE_NAME,
+                "-p",
+                "ActiveState",
+                "-p",
+                "UnitFileState",
+                "-p",
+                "NRestarts",
+                "-p",
+                "Result",
+            ]
         )
         n_restarts = 0
         svc_result = ""
+        out_act: str | None = None
+        out_en: str | None = None
         if rc_show == 0:
             for line in out_show.splitlines():
-                if line.startswith("NRestarts="):
+                if line.startswith("ActiveState="):
+                    out_act = line.split("=", 1)[1].strip()
+                elif line.startswith("UnitFileState="):
+                    out_en = line.split("=", 1)[1].strip()
+                elif line.startswith("NRestarts="):
                     try:
                         n_restarts = int(line.split("=", 1)[1].strip())
                     except ValueError:
@@ -918,8 +957,19 @@ def run_doctor(
                 elif line.startswith("Result="):
                     svc_result = line.split("=", 1)[1].strip()
 
-        active_ok = rc_act == 0 and out_act == "active"
-        enabled_ok = rc_en == 0 and out_en == "enabled"
+        if out_act is None:
+            rc_act, act_txt, _ = runner(["systemctl", "--user", "is-active", SERVICE_NAME])
+            out_act = act_txt if rc_act == 0 else (act_txt or "inactive")
+            active_ok = rc_act == 0 and out_act == "active"
+        else:
+            active_ok = out_act == "active"
+
+        if out_en is None:
+            rc_en, en_txt, _ = runner(["systemctl", "--user", "is-enabled", SERVICE_NAME])
+            out_en = en_txt
+            enabled_ok = rc_en == 0 and out_en == "enabled"
+        else:
+            enabled_ok = out_en == "enabled"
         if active_ok and enabled_ok and n_restarts < 3:
             extra_r = f", restarts={n_restarts}" if n_restarts else ""
             checks.append(

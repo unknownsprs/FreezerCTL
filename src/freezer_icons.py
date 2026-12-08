@@ -176,6 +176,45 @@ def detect_terminal_capabilities(
     )
 
 
+_MAX_ICON_FILE_BYTES = 4 * 1024 * 1024
+_WHICH_CACHE: dict[tuple[str, str], str | None] = {}
+
+
+def _cached_which(name: str) -> str | None:
+    key = (name, os.environ.get("PATH", ""))
+    if key not in _WHICH_CACHE:
+        _WHICH_CACHE[key] = shutil.which(name)
+    return _WHICH_CACHE[key]
+
+
+def _is_safe_rel_icon_segment(value: str) -> bool:
+    if not value or value in (".", ".."):
+        return False
+    if "\x00" in value or "/" in value or "\\" in value or ".." in value:
+        return False
+    return True
+
+
+def _default_trusted_absolute_icon_roots() -> list[Path]:
+    home = Path.home()
+    return [
+        home / ".local/share/icons",
+        home / ".local/share/pixmaps",
+        home / ".local/share/applications",
+        home / ".local/share/flatpak",
+        home / ".icons",
+        Path("/usr/share/icons"),
+        Path("/usr/share/pixmaps"),
+        Path("/usr/share/applications"),
+        Path("/usr/local/share/icons"),
+        Path("/usr/local/share/pixmaps"),
+        Path("/var/lib/flatpak"),
+        Path("/var/lib/snapd"),
+        Path("/snap"),
+        Path("/opt"),
+    ]
+
+
 def _can_encode_sixel() -> bool:
     """Return True if we can encode PNG icons to Sixel (Pillow built-in or ImageMagick)."""
     try:
@@ -184,7 +223,7 @@ def _can_encode_sixel() -> bool:
         return True
     except ImportError:
         pass
-    return bool(shutil.which("magick") or shutil.which("convert"))
+    return bool(_cached_which("magick") or _cached_which("convert"))
 
 
 def get_terminal_cell_pixels() -> tuple[float, float]:
@@ -257,7 +296,9 @@ def read_active_kde_icon_theme(kdeglobals_path: Path | None = None) -> str:
             if in_icons and "=" in line:
                 key, val = line.split("=", 1)
                 if key.strip() == "Theme" and val.strip():
-                    return val.strip()
+                    candidate_theme = val.strip()
+                    if _is_safe_rel_icon_segment(candidate_theme):
+                        return candidate_theme
     except OSError:
         pass
     return "breeze-dark"
@@ -336,11 +377,93 @@ class IconResolver:
             "Adwaita",
             "hicolor",
         ]
-        self._themes = list(dict.fromkeys(t for t in ordered_themes if t))
+        self._themes = list(dict.fromkeys(t for t in ordered_themes if _is_safe_rel_icon_segment(t)))
         self._cache: collections.OrderedDict[str, Path | None] = collections.OrderedDict()
         self._max_cache_size: int = 512
         self._generic_cached: Path | None = None
         self._generic_checked = False
+        self._index: dict[str, Path] | None = None
+        self._index_lower: dict[str, Path] | None = None
+        trusted: list[Path] = []
+        for r in (*self._icon_roots, *self._pixmap_dirs, *_default_trusted_absolute_icon_roots()):
+            try:
+                trusted.append(r.resolve())
+            except OSError:
+                trusted.append(r)
+        self._trusted_abs_roots: tuple[Path, ...] = tuple(dict.fromkeys(trusted))
+
+    def _build_index(self) -> None:
+        """Scan configured icon themes and pixmap directories once in priority order."""
+        index: dict[str, Path] = {}
+        index_lower: dict[str, Path] = {}
+        ext_rank = {ext: idx for idx, ext in enumerate(self._EXTENSIONS)}
+
+        def _scan_dir(d: Path) -> None:
+            try:
+                with os.scandir(d) as it:
+                    dir_best: dict[str, tuple[int, Path]] = {}
+                    for entry in it:
+                        name = entry.name
+                        dot = name.rfind(".")
+                        if dot <= 0:
+                            continue
+                        ext = name[dot:].lower()
+                        rank = ext_rank.get(ext)
+                        if rank is None:
+                            continue
+                        stem = name[:dot]
+                        prev = dir_best.get(stem)
+                        if prev is not None and prev[0] <= rank:
+                            continue
+                        try:
+                            if not entry.is_file(follow_symlinks=True):
+                                continue
+                        except OSError:
+                            continue
+                        dir_best[stem] = (rank, Path(entry.path))
+            except OSError:
+                return
+            for stem, (_, path) in dir_best.items():
+                if stem not in index:
+                    index[stem] = path
+                low = stem.lower()
+                if low not in index_lower:
+                    index_lower[low] = path
+
+        for theme in self._themes:
+            for root in self._icon_roots:
+                theme_dir = root / theme
+                if not theme_dir.is_dir():
+                    continue
+                for size in self._PREFERRED_SIZES:
+                    size_dir = theme_dir / size
+                    if size_dir.is_dir():
+                        for ctx in self._PREFERRED_CONTEXTS:
+                            _scan_dir(size_dir / ctx)
+                    for ctx in self._PREFERRED_CONTEXTS:
+                        _scan_dir(theme_dir / ctx / size)
+
+        for pdir in self._pixmap_dirs:
+            if pdir.is_dir():
+                _scan_dir(pdir)
+
+        self._index = index
+        self._index_lower = index_lower
+
+    def _resolve_absolute(self, candidate: Path) -> Path | None:
+        if candidate.suffix.lower() not in self._EXTENSIONS:
+            return None
+        try:
+            resolved = candidate.resolve(strict=True)
+            if not resolved.is_file():
+                return None
+            if resolved.stat().st_size > _MAX_ICON_FILE_BYTES:
+                return None
+        except OSError:
+            return None
+        if not any(resolved.is_relative_to(root) for root in self._trusted_abs_roots):
+            return None
+        return resolved
 
     def resolve(self, icon_name: str, *, allow_generic_fallback: bool = False) -> Path | None:
         key = icon_name.strip()
@@ -351,13 +474,14 @@ class IconResolver:
                 self._cache.move_to_end(key)
             else:
                 found = self._resolve_uncached(key)
-                # Try lowercase or last dotted segment if exact stem missed
-                if found is None and key != key.lower():
-                    found = self._resolve_uncached(key.lower())
-                if found is None and "." in key:
-                    short = key.rsplit(".", 1)[-1]
-                    if short and short != key:
-                        found = self._resolve_uncached(short)
+                # Try lowercase or last dotted segment if exact stem missed (relative safe names only)
+                if found is None and _is_safe_rel_icon_segment(key):
+                    if key != key.lower():
+                        found = self._resolve_uncached(key.lower())
+                    if found is None and "." in key:
+                        short = key.rsplit(".", 1)[-1]
+                        if short and short != key:
+                            found = self._resolve_uncached(short)
                 self._cache[key] = found
                 self._cache.move_to_end(key)
                 while len(self._cache) > self._max_cache_size:
@@ -376,50 +500,33 @@ class IconResolver:
         return self._generic_cached
 
     def _resolve_uncached(self, icon_name: str) -> Path | None:
+        if "\x00" in icon_name:
+            return None
         candidate = Path(icon_name)
-        if candidate.is_absolute() and candidate.is_file():
-            return candidate
+        if candidate.is_absolute():
+            return self._resolve_absolute(candidate)
+        if not _is_safe_rel_icon_segment(icon_name):
+            return None
 
         stem = icon_name
         for ext in self._EXTENSIONS:
             if stem.lower().endswith(ext):
                 stem = stem[: -len(ext)]
                 break
+        if not _is_safe_rel_icon_segment(stem):
+            return None
 
-        for theme in self._themes:
-            for root in self._icon_roots:
-                theme_dir = root / theme
-                if not theme_dir.is_dir():
-                    continue
-                for size in self._PREFERRED_SIZES:
-                    size_dir = theme_dir / size
-                    if size_dir.is_dir():
-                        for ctx in self._PREFERRED_CONTEXTS:
-                            ctx_dir = size_dir / ctx
-                            if not ctx_dir.is_dir():
-                                continue
-                            for ext in self._EXTENSIONS:
-                                p = ctx_dir / f"{stem}{ext}"
-                                if p.is_file():
-                                    return p
-                    for ctx in self._PREFERRED_CONTEXTS:
-                        breeze_dir = theme_dir / ctx / size
-                        if not breeze_dir.is_dir():
-                            continue
-                        for ext in self._EXTENSIONS:
-                            p = breeze_dir / f"{stem}{ext}"
-                            if p.is_file():
-                                return p
-
-        for pdir in self._pixmap_dirs:
-            if not pdir.is_dir():
-                continue
-            for ext in self._EXTENSIONS:
-                p = pdir / f"{stem}{ext}"
-                if p.is_file():
-                    return p
-
-        return None
+        if self._index is None:
+            self._build_index()
+        assert self._index is not None and self._index_lower is not None
+        found = self._index.get(stem) or self._index_lower.get(stem.lower())
+        if found is not None:
+            try:
+                if found.stat().st_size > _MAX_ICON_FILE_BYTES:
+                    return None
+            except OSError:
+                return None
+        return found
 
 
 def _trim_and_resize_rgba(raw_png_or_path: bytes | Path, max_px: int = 128) -> tuple[bytes, int, int] | None:
@@ -451,11 +558,16 @@ def _trim_and_resize_rgba(raw_png_or_path: bytes | Path, max_px: int = 128) -> t
 
 def _rasterize_icon_to_png(icon_path: Path, size_px: int = 128) -> tuple[bytes, int, int] | None:
     """Convert an SVG/PNG/XPM icon into a trimmed, aspect-ratio-preserving PNG."""
+    try:
+        if icon_path.stat().st_size > _MAX_ICON_FILE_BYTES:
+            return None
+    except OSError:
+        return None
     suffix = icon_path.suffix.lower()
 
     if suffix == ".svg":
         raw_png: bytes | None = None
-        rsvg = shutil.which("rsvg-convert")
+        rsvg = _cached_which("rsvg-convert")
         if rsvg:
             try:
                 proc = subprocess.run(
@@ -469,7 +581,7 @@ def _rasterize_icon_to_png(icon_path: Path, size_px: int = 128) -> tuple[bytes, 
             except Exception:
                 pass
         if raw_png is None:
-            magick = shutil.which("magick") or shutil.which("convert")
+            magick = _cached_which("magick") or _cached_which("convert")
             if magick:
                 try:
                     proc = subprocess.run(
@@ -477,7 +589,7 @@ def _rasterize_icon_to_png(icon_path: Path, size_px: int = 128) -> tuple[bytes, 
                             magick,
                             "-background",
                             "none",
-                            str(icon_path.resolve()),
+                            f"svg:{icon_path.resolve()}",
                             "-resize",
                             f"{size_px}x{size_px}",
                             "png:-",
@@ -501,8 +613,15 @@ def _rasterize_icon_to_png(icon_path: Path, size_px: int = 128) -> tuple[bytes, 
 
     if suffix == ".png":
         try:
+            import PIL.Image  # noqa: F401
+            # Pillow is installed and rejected this file -> do not pass raw unvalidated bytes.
+            return None
+        except ImportError:
+            pass
+        try:
             data = icon_path.read_bytes()
-            return data, size_px, size_px
+            if data.startswith(b"\x89PNG\r\n\x1a\n"):
+                return data, size_px, size_px
         except OSError:
             return None
     return None
@@ -687,28 +806,36 @@ def _encode_sixel_pillow(
     return "".join(out).encode("ascii")
 
 
-def _encode_sixel_image(
+def _encode_sixel_raw(
     png_bytes: bytes,
     *,
-    row: int,
-    col: int,
     width_px: int = 64,
     height_px: int | None = None,
+    already_fitted: bool = False,
 ) -> bytes | None:
-    """Convert PNG bytes to a positioned Sixel escape sequence (Pillow first, ImageMagick fallback)."""
-    fitted = _fit_png_to_pixel_box(png_bytes, width_px, height_px or width_px)
-    sixel_raw = _encode_sixel_pillow(fitted if fitted is not None else png_bytes)
+    """Encode PNG bytes to raw Sixel payload (Pillow first, ImageMagick fallback)."""
+    target_h = height_px or width_px
+    src_bytes = png_bytes if already_fitted else (_fit_png_to_pixel_box(png_bytes, width_px, target_h) or png_bytes)
+    sixel_raw = _encode_sixel_pillow(src_bytes)
 
     if not sixel_raw:
-        magick = shutil.which("magick") or shutil.which("convert")
+        magick = _cached_which("magick") or _cached_which("convert")
         if magick:
             tmp_path: Path | None = None
             try:
                 with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
-                    tf.write(fitted if fitted is not None else png_bytes)
+                    tf.write(src_bytes)
                     tmp_path = Path(tf.name)
                 proc = subprocess.run(
-                    [magick, str(tmp_path), "sixel:-"],
+                    [
+                        magick,
+                        "-background",
+                        "none",
+                        f"png:{tmp_path}",
+                        "-resize",
+                        f"{width_px}x{target_h}",
+                        "sixel:-",
+                    ],
                     capture_output=True,
                     timeout=3,
                     check=True,
@@ -724,6 +851,19 @@ def _encode_sixel_image(
                     except OSError:
                         pass
 
+    return sixel_raw or None
+
+
+def _encode_sixel_image(
+    png_bytes: bytes,
+    *,
+    row: int,
+    col: int,
+    width_px: int = 64,
+    height_px: int | None = None,
+) -> bytes | None:
+    """Convert PNG bytes to a positioned Sixel escape sequence (Pillow first, ImageMagick fallback)."""
+    sixel_raw = _encode_sixel_raw(png_bytes, width_px=width_px, height_px=height_px)
     if not sixel_raw:
         return None
     return (
@@ -983,7 +1123,12 @@ class TerminalImageRenderer:
                 self._lru_put(
                     self._sixel_raw_cache,
                     fit_key,
-                    _encode_sixel_pillow(fitted_png if fitted_png is not None else png_bytes),
+                    _encode_sixel_raw(
+                        fitted_png if fitted_png is not None else png_bytes,
+                        width_px=target_w,
+                        height_px=target_h,
+                        already_fitted=(fitted_png is not None),
+                    ),
                     self._MAX_RENDER_CACHE,
                 )
             else:
@@ -991,7 +1136,7 @@ class TerminalImageRenderer:
             sixel_raw = self._sixel_raw_cache[fit_key]
             if sixel_raw:
                 # Atomic Synchronized Output: reset SGR, wipe previous + current box cells,
-                # emit P2=0 Sixel at (row, col), and restore cursor in a single complete write.
+                # emit Sixel at (row, col), and restore cursor in a single complete write.
                 parts: list[bytes] = [b"\x1b[?2026h\x1b7\x1b[0m" if sync_wrap else b"\x1b7\x1b[0m"]
                 if prev is not None:
                     _, p_row, p_col, p_cols, p_rows = prev
@@ -1002,14 +1147,6 @@ class TerminalImageRenderer:
                 parts.append(sixel_raw)
                 parts.append(b"\x1b8\x1b[?2026l" if sync_wrap else b"\x1b8")
                 payload = b"".join(parts)
-            else:
-                payload = _encode_sixel_image(
-                    png_bytes,
-                    row=row,
-                    col=col,
-                    width_px=target_w,
-                    height_px=target_h,
-                )
 
         if not payload:
             return False

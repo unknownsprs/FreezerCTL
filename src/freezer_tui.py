@@ -628,6 +628,8 @@ def save_profile_override(
         raise ValueError(f"Invalid profile name: {profile_name!r}")
 
     text = _ensure_config_text(cfg_path)
+    if text and not text.endswith("\n"):
+        text += "\n"
     header = f"[profiles.{pname}]"
     rendered = _render_toml_scalar(value)
     line = f"{key} = {rendered}"
@@ -3170,7 +3172,8 @@ def _apply_settings_key_update(
 ) -> tuple[Any, str]:
     """Update a setting in the active profile if overridden there, else in root config."""
     cfg = load_config(cfg_path)
-    active_prof = str(status.get("active_profile") or cfg.active_profile or "default").strip().lower()
+    _, eff_prof = cfg.effective_for_power(False)
+    active_prof = str(status.get("active_profile") or eff_prof or "default").strip().lower()
     if active_prof not in ("", "default", "base") and key in _PROFILE_OVERRIDABLE_KEYS:
         prof = cfg.all_profiles().get(active_prof)
         if prof is not None and getattr(prof, key, None) is not None:
@@ -3193,21 +3196,22 @@ def _build_settings_items(
     """Build rows: (key, label, badge, action_id, is_subitem)."""
     effective: dict[str, Any] = dict(status)
     if cfg is not None and not status.get("daemon_running"):
+        eff_cfg, eff_prof = cfg.effective_for_power(False)
         cfg_defaults: dict[str, Any] = {
-            "trigger_mode": cfg.trigger_mode,
-            "debounce_seconds": cfg.debounce_seconds,
-            "dry_run": cfg.dry_run,
-            "skip_if_playing_audio": cfg.skip_if_playing_audio,
-            "skip_if_busy": cfg.skip_if_busy,
-            "skip_if_inhibited": cfg.skip_if_inhibited,
-            "skip_tray_only_apps": cfg.skip_tray_only_apps,
-            "ipc_guard_mode": cfg.ipc_guard_mode,
-            "keep_other_monitor_fullscreen": cfg.keep_other_monitor_fullscreen,
-            "skip_fuse_mounts": cfg.skip_fuse_mounts,
-            "skip_visible_windows": cfg.skip_visible_windows,
-            "monitor_stats": cfg.monitor_stats,
-            "active_profile": cfg.active_profile,
-            "auto_power_profiles": cfg.auto_power_profiles,
+            "trigger_mode": eff_cfg.trigger_mode,
+            "debounce_seconds": eff_cfg.debounce_seconds,
+            "dry_run": eff_cfg.dry_run,
+            "skip_if_playing_audio": eff_cfg.skip_if_playing_audio,
+            "skip_if_busy": eff_cfg.skip_if_busy,
+            "skip_if_inhibited": eff_cfg.skip_if_inhibited,
+            "skip_tray_only_apps": eff_cfg.skip_tray_only_apps,
+            "ipc_guard_mode": eff_cfg.ipc_guard_mode,
+            "keep_other_monitor_fullscreen": eff_cfg.keep_other_monitor_fullscreen,
+            "skip_fuse_mounts": eff_cfg.skip_fuse_mounts,
+            "skip_visible_windows": eff_cfg.skip_visible_windows,
+            "monitor_stats": eff_cfg.monitor_stats,
+            "active_profile": eff_prof,
+            "auto_power_profiles": eff_cfg.auto_power_profiles,
         }
         for k, v in cfg_defaults.items():
             if k not in effective or effective[k] is None:

@@ -1373,7 +1373,7 @@ class TestTask5TuiConfigAndUiFixes(unittest.TestCase):
             dry_run=False,
             skip_if_playing_audio=False,
             monitor_stats=True,
-            active_profile="gaming",
+            active_profile="default",
         )
         stopped_items = _build_settings_items(
             {"daemon_running": False},
@@ -1387,7 +1387,20 @@ class TestTask5TuiConfigAndUiFixes(unittest.TestCase):
         self.assertEqual(stopped_by_action["toggle_dry_run"], "OFF")
         self.assertEqual(stopped_by_action["toggle_audio"], "OFF")
         self.assertEqual(stopped_by_action["toggle_monitor"], "ON")
-        self.assertEqual(stopped_by_action["profiles"], "gaming")
+        self.assertEqual(stopped_by_action["profiles"], "default")
+
+        # Offline settings with an active built-in profile must display effective profile overrides
+        cfg_gaming = Config(trigger_mode="unfocused", debounce_seconds=12, active_profile="gaming")
+        gaming_items = _build_settings_items(
+            {"daemon_running": False},
+            guards_expanded=False,
+            unicode_ok=False,
+            cfg=cfg_gaming,
+        )
+        gaming_by_action = {row[3]: row[2] for row in gaming_items}
+        self.assertEqual(gaming_by_action["switch_mode"], "fullscreen")
+        self.assertEqual(gaming_by_action["cycle_debounce"], "3s")
+        self.assertEqual(gaming_by_action["profiles"], "gaming")
 
         # 4) Custom theme base alias (e.g. "tokyonight" -> "tokyo-night")
         with tempfile.TemporaryDirectory() as tmp:
@@ -1818,6 +1831,123 @@ class TestTask6MonitorIconsAndDoctorFixes(unittest.TestCase):
         ready = _wait_for_daemon_ready(probe, timeout=1.0, interval=0.001)
         self.assertTrue(ready)
         self.assertEqual(attempts, 3)
+
+
+class TestReviewFixes(unittest.TestCase):
+    def test_review_unit_has_listening_service_sanitizes_socket_name(self) -> None:
+        from freezer_core import LinuxIpcSocketInspector, _UnitFdScan
+
+        insp = LinuxIpcSocketInspector(backend=mock.Mock())
+        scan = _UnitFdScan(pids=frozenset({101}), has_fuse=False, active_downloads=(), socket_inodes=frozenset({777}), fd_unreadable_pids=0)
+        with (
+            mock.patch("freezer_core.read_proc_net_sockets", return_value=({}, {})),
+            mock.patch(
+                "freezer_core.query_unix_sockets_netlink",
+                return_value={777: (10, 0, "/tmp/\x1b[31mevil\x07.sock")},
+            ),
+        ):
+            reason = insp.unit_has_listening_service("app-demo-1.scope", fd_scan=scan)
+        self.assertIsNotNone(reason)
+        assert reason is not None
+        self.assertNotIn("\x1b", reason)
+        self.assertNotIn("\x07", reason)
+        self.assertIn("evil", reason)
+        self.assertIn(".sock", reason)
+
+    def test_review_save_profile_override_handles_eof_header_without_trailing_newline(self) -> None:
+        from freezer_core import load_config
+        from freezer_tui import save_profile_override
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text('trigger_mode = "unfocused"\n\n[profiles.gaming]', encoding="utf-8")
+            save_profile_override(cfg_path, "gaming", "debounce_seconds", 9)
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.all_profiles()["gaming"].debounce_seconds, 9)
+
+    def test_review_kwin_owner_subscribe_order_and_stale_owner_self_heal(self) -> None:
+        import freezerctld
+
+        events: list[str] = []
+        daemon = object.__new__(freezerctld.FreezerCTLDaemon)
+        daemon._enforce_kwin_sender = True
+        daemon._kwin_bus_owner = ":1.old"
+        daemon._kwin_owner_refresh_ts = 0.0
+        daemon.bus = mock.Mock()
+
+        def fake_subscribe(*args, **kwargs):
+            events.append("subscribe")
+            return 42
+
+        def fake_refresh():
+            events.append("refresh")
+            daemon._kwin_bus_owner = ":1.new"
+            return ":1.new"
+
+        daemon.bus.signal_subscribe.side_effect = fake_subscribe
+        daemon._refresh_kwin_bus_owner = fake_refresh
+
+        daemon._subscribe_kwin_owner()
+        self.assertEqual(events, ["subscribe", "refresh"])
+
+        # Simulate stale owner: sender ":1.new" differs from cached ":1.old" -> self-heals via rate-limited refresh
+        daemon._kwin_bus_owner = ":1.old"
+        daemon._kwin_owner_refresh_ts = 0.0
+        self.assertTrue(daemon._is_authorized_kwin_sender(":1.new"))
+        self.assertEqual(daemon._kwin_bus_owner, ":1.new")
+
+        # Subsequent mismatch within cooldown does NOT spam refresh
+        refresh_count_before = len(events)
+        self.assertFalse(daemon._is_authorized_kwin_sender(":1.attacker"))
+        self.assertEqual(len(events), refresh_count_before)
+
+    def test_review_netlink_evicts_socket_on_empty_recv_eof(self) -> None:
+        import freezer_core
+
+        fake_sock = mock.Mock()
+        fake_sock.recv.return_value = b""
+        freezer_core._NETLINK_SOCK_LOCAL.sock = fake_sock
+        try:
+            res = freezer_core.query_unix_sockets_netlink()
+            self.assertEqual(res, {})
+            self.assertIsNone(getattr(freezer_core._NETLINK_SOCK_LOCAL, "sock", None))
+            fake_sock.close.assert_called_once()
+        finally:
+            freezer_core._NETLINK_SOCK_LOCAL.sock = None
+
+    def test_review_sync_periodic_timers_skips_when_shutting_down(self) -> None:
+        import freezerctld
+
+        daemon = object.__new__(freezerctld.FreezerCTLDaemon)
+        daemon._owns_bus_name = True
+        daemon._shutting_down = True
+        daemon._monitor_timer_id = None
+        daemon._ipc_poll_timer_id = None
+        daemon.controller = mock.Mock()
+        daemon.controller.effective_config.monitor_stats = True
+        daemon.controller.paused = False
+        daemon.controller.frozen_units = {"app-firefox-1.scope"}
+
+        with (
+            mock.patch.object(freezerctld.GLib, "timeout_add_seconds", side_effect=AssertionError("no timer on shutdown")),
+            mock.patch.object(freezerctld.GLib, "timeout_add", side_effect=AssertionError("no timer on shutdown")),
+        ):
+            daemon._sync_periodic_timers()
+
+    def test_review_icon_absolute_symlink_extension_check(self) -> None:
+        import freezer_icons as fi
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            icon_root = root / "icons"
+            icon_root.mkdir()
+            target_txt = icon_root / "secret.txt"
+            target_txt.write_text("not an image", encoding="utf-8")
+            link_png = icon_root / "fake.png"
+            link_png.symlink_to(target_txt)
+
+            resolver = fi.IconResolver(icon_roots=[icon_root], pixmap_dirs=[], active_theme="breeze")
+            self.assertIsNone(resolver.resolve(str(link_png)))
 
 if __name__ == "__main__":
     unittest.main()

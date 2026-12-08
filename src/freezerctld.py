@@ -303,7 +303,7 @@ class FreezerCTLDaemon:
 
     def _sync_periodic_timers(self) -> None:
         """Arm/disarm periodic GLib timers so idle sessions have zero polling wakeups."""
-        if not getattr(self, "_owns_bus_name", False):
+        if not getattr(self, "_owns_bus_name", False) or getattr(self, "_shutting_down", False):
             return
         want_monitor = bool(self.controller.effective_config.monitor_stats)
         if want_monitor and self._monitor_timer_id is None:
@@ -941,24 +941,23 @@ class FreezerCTLDaemon:
             LOGGER.debug("Ignoring malformed NameOwnerChanged payload", exc_info=True)
 
     def _subscribe_kwin_owner(self) -> None:
-        self._refresh_kwin_bus_owner()
         bus = getattr(self, "bus", None)
-        if bus is None:
-            return
-        try:
-            self._kwin_owner_sub_id = int(
-                bus.signal_subscribe(
-                    "org.freedesktop.DBus",
-                    "org.freedesktop.DBus",
-                    "NameOwnerChanged",
-                    "/org/freedesktop/DBus",
-                    "org.kde.KWin",
-                    Gio.DBusSignalFlags.NONE,
-                    self._on_kwin_owner_changed,
+        if bus is not None:
+            try:
+                self._kwin_owner_sub_id = int(
+                    bus.signal_subscribe(
+                        "org.freedesktop.DBus",
+                        "org.freedesktop.DBus",
+                        "NameOwnerChanged",
+                        "/org/freedesktop/DBus",
+                        "org.kde.KWin",
+                        Gio.DBusSignalFlags.NONE,
+                        self._on_kwin_owner_changed,
+                    )
                 )
-            )
-        except Exception as exc:
-            LOGGER.debug("Could not subscribe to KWin NameOwnerChanged: %s", exc)
+            except Exception as exc:
+                LOGGER.debug("Could not subscribe to KWin NameOwnerChanged: %s", exc)
+        self._refresh_kwin_bus_owner()
 
     def _is_authorized_kwin_sender(self, sender: str) -> bool:
         if not getattr(self, "_enforce_kwin_sender", False):
@@ -966,7 +965,12 @@ class FreezerCTLDaemon:
         if not sender:
             return False
         owner = getattr(self, "_kwin_bus_owner", None)
-        if not owner:
+        if owner and sender == owner:
+            return True
+        now = time.monotonic()
+        last_ref = float(getattr(self, "_kwin_owner_refresh_ts", 0.0))
+        if not owner or (now - last_ref) >= 1.0:
+            self._kwin_owner_refresh_ts = now
             owner = self._refresh_kwin_bus_owner()
         return bool(owner and sender == owner)
 

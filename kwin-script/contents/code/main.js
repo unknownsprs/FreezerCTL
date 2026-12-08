@@ -299,7 +299,7 @@ function sortWindowItems(itemsMap) {
 
 function sendVisibleWindows(force, excludedWin) {
     const activeWin = workspace.activeWindow;
-    if (activeWin && isTrackableWindow(activeWin)) {
+    if (activeWin && activeWin !== excludedWin && isTrackableWindow(activeWin)) {
         lastTrackableActiveOut = outputKey(activeWin);
     }
     const activeOut = lastTrackableActiveOut;

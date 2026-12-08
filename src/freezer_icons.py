@@ -455,7 +455,7 @@ class IconResolver:
             return None
         try:
             resolved = candidate.resolve(strict=True)
-            if not resolved.is_file():
+            if resolved.suffix.lower() not in self._EXTENSIONS or not resolved.is_file():
                 return None
             if resolved.stat().st_size > _MAX_ICON_FILE_BYTES:
                 return None

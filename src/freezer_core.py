@@ -1575,6 +1575,7 @@ def query_unix_sockets_netlink() -> dict[int, tuple[int, int, str]]:
     results: dict[int, tuple[int, int, str]] = {}
     sock: socket.socket | None = getattr(_NETLINK_SOCK_LOCAL, "sock", None)
     netlink_failed = False
+    completed = False
     try:
         if sock is None:
             sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG)
@@ -1613,6 +1614,7 @@ def query_unix_sockets_netlink() -> dict[int, tuple[int, int, str]]:
                 if nlen < 16 or pos + nlen > len(data):
                     break
                 if ntype == NLMSG_DONE:
+                    completed = True
                     done = True
                     break
                 if ntype == NLMSG_ERROR:
@@ -1645,7 +1647,7 @@ def query_unix_sockets_netlink() -> dict[int, tuple[int, int, str]]:
         netlink_failed = True
         LOGGER.debug("NETLINK_SOCK_DIAG AF_UNIX query failed: %s", exc)
     finally:
-        if netlink_failed and sock is not None:
+        if (netlink_failed or not completed) and sock is not None:
             _NETLINK_SOCK_LOCAL.sock = None
             with _NETLINK_OPEN_LOCK:
                 _NETLINK_OPEN_SOCKS.discard(sock)
@@ -2020,7 +2022,7 @@ class LinuxIpcSocketInspector:
             if u_info is not None:
                 state_int, _rq, name = u_info
                 if state_int in (10, 7) and not is_ignored_unix_socket_path(name):
-                    short = os.path.basename(name.lstrip("\x00@")) or name.lstrip("\x00@")
+                    short = sanitize_terminal_text(os.path.basename(name.lstrip("\x00@")) or name.lstrip("\x00@")) or "unix"
                     return f"listening IPC ({short})"
 
         return None

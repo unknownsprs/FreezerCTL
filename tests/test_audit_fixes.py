@@ -1198,5 +1198,306 @@ class TestTask4SecurityAndLifecycle(unittest.TestCase):
         self.assertNotIn('sed "s|^Exec=.*', install_sh)
         self.assertNotIn('sed "s|^ExecStart=.*', install_sh)
 
+
+class TestTask5TuiConfigAndUiFixes(unittest.TestCase):
+    def test_f12_toml_config_writer_handles_brackets_comments_backrefs_and_profile_names(self) -> None:
+        from freezer_core import load_config
+        from freezer_tui import (
+            save_allowlist_and_overrides_to_config,
+            save_allowlist_to_config,
+            save_profile_override,
+            set_config_key,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                'trigger_mode = "unfocused"\n'
+                'debounce_seconds = 5\n'
+                'allowlist = [\n'
+                '  "app-[a-z]", # comment with ] bracket\n'
+                '  "firefox",\n'
+                ']\n'
+                '\n'
+                '[app_modes] # trailing comment\n'
+                '"firefox" = "fullscreen"\n'
+                '\n'
+                '[profiles.work] # another comment\n'
+                'debounce_seconds = 10\n',
+                encoding="utf-8",
+            )
+            # Updating allowlist must replace the ENTIRE array even with ] in string/comment
+            save_allowlist_to_config(cfg_path, ["librewolf", "app-[0-9]"])
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.allowlist, ("librewolf", "app-[0-9]"))
+
+            # Updating allowlist + overrides must also preserve commented tables & parse cleanly
+            save_allowlist_and_overrides_to_config(
+                cfg_path, ["librewolf"], {"librewolf": "fullscreen"}, {"librewolf": 7}
+            )
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.allowlist, ("librewolf",))
+            self.assertEqual(dict(cfg.app_modes), {"librewolf": "fullscreen"})
+            self.assertEqual(dict(cfg.app_delays), {"librewolf": 7})
+
+            # Backslashes/regex group syntax in values must not crash or corrupt TOML
+            set_config_key(cfg_path, "theme", r"my\1theme")
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.theme, r"my\1theme")
+
+            # Inserting a new root key when the first table has a trailing comment must stay in root
+            set_config_key(cfg_path, "monitor_stats", True)
+            cfg = load_config(cfg_path)
+            self.assertTrue(cfg.monitor_stats)
+
+            # Updating profile with commented header works
+            save_profile_override(cfg_path, "work", "debounce_seconds", 12)
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.all_profiles()["work"].debounce_seconds, 12)
+
+            # Invalid profile names with TOML injection chars must raise ValueError
+            for bad in ("evil]\n[other", "bad name", "foo/bar", "a\nb"):
+                with self.assertRaises(ValueError):
+                    save_profile_override(cfg_path, bad, "debounce_seconds", 5)
+
+    def test_f13_profile_override_seeds_builtin_defaults_and_settings_respects_active_profile(self) -> None:
+        from freezer_core import DEFAULT_PROFILES, load_config
+        from freezer_tui import _apply_settings_key_update, save_profile_override
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                'trigger_mode = "fullscreen"\n'
+                'debounce_seconds = 5\n'
+                'active_profile = "battery"\n',
+                encoding="utf-8",
+            )
+            # Editing ONLY debounce_seconds on built-in 'battery' profile must keep its built-in trigger_mode="unfocused"
+            save_profile_override(cfg_path, "battery", "debounce_seconds", 8)
+            cfg = load_config(cfg_path)
+            bat = cfg.all_profiles()["battery"]
+            self.assertEqual(bat.debounce_seconds, 8)
+            self.assertEqual(bat.trigger_mode, DEFAULT_PROFILES["battery"].trigger_mode)
+
+            # Toggling trigger_mode from Settings while 'battery' profile overrides trigger_mode must update [profiles.battery]
+            new_val, target_prof = _apply_settings_key_update(
+                cfg_path,
+                {"active_profile": "battery"},
+                "trigger_mode",
+                lambda cur: "fullscreen" if cur == "unfocused" else "unfocused",
+            )
+            self.assertEqual(target_prof, "battery")
+            self.assertEqual(new_val, "fullscreen")
+            cfg2 = load_config(cfg_path)
+            self.assertEqual(cfg2.all_profiles()["battery"].trigger_mode, "fullscreen")
+
+            # Toggling a key NOT overridden by 'battery' (e.g. dry_run) updates root config
+            new_dry, target_prof2 = _apply_settings_key_update(
+                cfg_path,
+                {"active_profile": "battery"},
+                "dry_run",
+                lambda cur: not cur,
+            )
+            self.assertEqual(target_prof2, "default")
+            self.assertFalse(new_dry)
+            cfg3 = load_config(cfg_path)
+            self.assertFalse(cfg3.dry_run)
+
+    def test_f21_kdialog_picker_inserts_double_dash_before_checklist_items(self) -> None:
+        import freezer_tui
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text('allowlist = []\n', encoding="utf-8")
+            captured: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                captured.append(list(cmd))
+                return mock.Mock(returncode=1, stdout="")
+
+            with (
+                mock.patch.object(freezer_tui.shutil, "which", return_value="/usr/bin/kdialog"),
+                mock.patch.object(
+                    freezer_tui,
+                    "discover_selectable_apps",
+                    return_value=[
+                        freezer_tui.SelectableApp(
+                            resource_class="--evil-flag",
+                            display_name="Evil App",
+                            running=True,
+                            selected=False,
+                        )
+                    ],
+                ),
+                mock.patch.object(freezer_tui.subprocess, "run", side_effect=fake_run),
+            ):
+                freezer_tui.run_kdialog_picker(cfg_path, ["--evil-flag"], lambda: (True, "ok"))
+
+            self.assertEqual(len(captured), 1)
+            cmd = captured[0]
+            self.assertIn("--", cmd)
+            self.assertGreater(cmd.index("--"), cmd.index("--checklist") + 1)
+            self.assertEqual(cmd.index("--") + 1, cmd.index("--evil-flag"))
+
+    def test_f27_tui_exact_suffix_zero_debounce_stopped_settings_and_theme_alias(self) -> None:
+        from freezer_core import Config
+        from freezer_themes import FROST_THEME, TOKYO_NIGHT_THEME, load_custom_theme_file
+        from freezer_tui import _build_settings_items, build_tracked_unit_items
+
+        # 1) "code" must NOT match "barcode"
+        status = {
+            "frozen_units": [
+                {"unit": "app-code-123.scope", "resource_class": "code", "freezer_state": "frozen"},
+            ],
+            "dry_run_frozen_units": [],
+            "postponed_units": {},
+            "unit_classes": {},
+        }
+        items = build_tracked_unit_items(status, {"barcode": ("Barcode Scanner", "barcode")})
+        self.assertEqual(len(items), 1)
+        self.assertNotEqual(items[0].display_name, "Barcode Scanner")
+
+        # 2) debounce_seconds = 0 must render as "0s", not "5s"
+        s_items = _build_settings_items(
+            {"daemon_running": True, "debounce_seconds": 0},
+            guards_expanded=False,
+            unicode_ok=False,
+        )
+        by_action = {row[3]: row[2] for row in s_items}
+        self.assertEqual(by_action["cycle_debounce"], "0s")
+
+        # 3) Stopped daemon Settings with cfg falls back to actual config values instead of defaults
+        cfg = Config(
+            trigger_mode="fullscreen",
+            debounce_seconds=12,
+            dry_run=False,
+            skip_if_playing_audio=False,
+            monitor_stats=True,
+            active_profile="gaming",
+        )
+        stopped_items = _build_settings_items(
+            {"daemon_running": False},
+            guards_expanded=True,
+            unicode_ok=False,
+            cfg=cfg,
+        )
+        stopped_by_action = {row[3]: row[2] for row in stopped_items}
+        self.assertEqual(stopped_by_action["switch_mode"], "fullscreen")
+        self.assertEqual(stopped_by_action["cycle_debounce"], "12s")
+        self.assertEqual(stopped_by_action["toggle_dry_run"], "OFF")
+        self.assertEqual(stopped_by_action["toggle_audio"], "OFF")
+        self.assertEqual(stopped_by_action["toggle_monitor"], "ON")
+        self.assertEqual(stopped_by_action["profiles"], "gaming")
+
+        # 4) Custom theme base alias (e.g. "tokyonight" -> "tokyo-night")
+        with tempfile.TemporaryDirectory() as tmp:
+            tf = Path(tmp) / "custom_tn.toml"
+            tf.write_text('base = "tokyonight"\nlabel = "Custom TN"\n', encoding="utf-8")
+            spec = load_custom_theme_file(tf)
+            self.assertIsNotNone(spec)
+            assert spec is not None
+            self.assertEqual(spec.accent, TOKYO_NIGHT_THEME.accent)
+            self.assertNotEqual(spec.accent, FROST_THEME.accent)
+
+    def test_f29_tui_skips_desktop_rescan_when_map_passed_and_caches_profiles_config(self) -> None:
+        import freezer_tui
+
+        # 1) discover_selectable_apps skips _scan_desktop_entries when desktop_map is provided
+        with mock.patch.object(
+            freezer_tui, "_scan_desktop_entries", side_effect=AssertionError("should not rescan")
+        ):
+            apps = freezer_tui.discover_selectable_apps(
+                ["firefox"],
+                desktop_map={"firefox": ("Firefox", "firefox")},
+            )
+        self.assertEqual(len(apps), 1)
+        self.assertEqual(apps[0].display_name, "Firefox")
+
+        # 2) _run_profiles_view does not reload config.toml on every idle timeout/navigation tick
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text('trigger_mode = "unfocused"\ndebounce_seconds = 5\n', encoding="utf-8")
+
+            fake_scr = mock.MagicMock()
+            fake_scr.getmaxyx.return_value = (30, 100)
+            # Three idle timeouts, then 'j' nav, then 'q' quit
+            fake_scr.getch.side_effect = [-1, -1, -1, ord("j"), ord("q")]
+            theme = mock.MagicMock()
+            for attr in ("badge_accent", "border", "ice", "ok", "dim", "warn", "accent", "selected", "footer"):
+                setattr(theme, attr, 0)
+            caps = freezer_tui.TerminalCapabilities(protocol="none", unicode=False)
+            renderer = mock.MagicMock()
+            status_cache = freezer_tui._StatusCache(lambda: {"daemon_running": True}, ttl=60.0)
+
+            real_load = freezer_tui.load_config
+            load_calls = 0
+
+            def counting_load(path):
+                nonlocal load_calls
+                load_calls += 1
+                return real_load(path)
+
+            with (
+                mock.patch.object(freezer_tui, "load_config", side_effect=counting_load),
+                mock.patch.object(freezer_tui, "_safe_addstr"),
+                mock.patch.object(freezer_tui, "_draw_box"),
+                mock.patch.object(freezer_tui, "_draw_scrollbar"),
+                mock.patch.object(freezer_tui, "_draw_footer"),
+            ):
+                freezer_tui._run_profiles_view(
+                    fake_scr,
+                    cfg_path=cfg_path,
+                    theme=theme,
+                    caps=caps,
+                    renderer=renderer,
+                    status_cache=status_cache,
+                    do_reload=lambda: (True, "ok"),
+                )
+            self.assertEqual(load_calls, 1)
+
+        # 3) _run_frozen_postponed_view skips redundant erase() on unchanged idle timeouts
+        fake_scr2 = mock.MagicMock()
+        fake_scr2.getmaxyx.return_value = (30, 100)
+        fake_scr2.getch.side_effect = [-1, -1, -1, ord("q")]
+        theme2 = mock.MagicMock()
+        for attr in (
+            "badge_ice", "badge_accent", "badge_warn", "dim", "ice", "border",
+            "err", "warn", "accent", "selected", "ok", "footer",
+        ):
+            setattr(theme2, attr, 0)
+        caps2 = freezer_tui.TerminalCapabilities(protocol="none", unicode=False)
+        renderer2 = mock.MagicMock()
+        static_status = {
+            "daemon_running": True,
+            "frozen_units": [],
+            "dry_run_frozen_units": [],
+            "postponed_units": {},
+            "unit_classes": {},
+        }
+        status_cache2 = freezer_tui._StatusCache(lambda: static_status, ttl=60.0)
+        with (
+            mock.patch.object(freezer_tui, "_safe_addstr"),
+            mock.patch.object(freezer_tui, "_draw_box"),
+            mock.patch.object(freezer_tui, "_draw_scrollbar"),
+            mock.patch.object(freezer_tui, "_draw_footer"),
+            mock.patch.object(
+                freezer_tui,
+                "_refresh_with_icon",
+                return_value=(False, None, 0.0, False),
+            ),
+        ):
+            freezer_tui._run_frozen_postponed_view(
+                fake_scr2,
+                theme=theme2,
+                caps=caps2,
+                renderer=renderer2,
+                desktop_map={},
+                status_cache=status_cache2,
+                do_thaw_unit=lambda u: (True, "ok"),
+                do_thaw_all=lambda: (True, "ok"),
+                do_freeze_now=lambda: (True, "ok"),
+            )
+        self.assertEqual(fake_scr2.erase.call_count, 1)
+
 if __name__ == "__main__":
     unittest.main()

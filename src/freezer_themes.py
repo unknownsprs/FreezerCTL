@@ -674,6 +674,7 @@ def load_custom_theme_file(
 
     lookup = base_lookup or {t.name: t for t in _STATIC_BUILTIN_THEMES}
     base_name = str(raw.get("base", DEFAULT_THEME_NAME)).strip().lower()
+    base_name = _THEME_ALIASES.get(base_name, base_name)
     base = lookup.get(base_name, FROST_THEME)
 
     colors: dict[str, Any] = {}

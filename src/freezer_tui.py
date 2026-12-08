@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freezer_core import (
+    DEFAULT_PROFILES,
     PER_APP_DELAY_PRESETS,
+    Config,
     extract_scope_slug,
     is_denylisted,
     load_config,
@@ -288,6 +290,7 @@ def discover_selectable_apps(
     tracked_classes: list[str] | set[str] | None = None,
     desktop_dirs: list[Path] | None = None,
     tray_units: list[str] | set[str] | None = None,
+    desktop_map: dict[str, tuple[str, str]] | None = None,
 ) -> list[SelectableApp]:
     """Discover installed GUI apps and currently running KWin classes eligible for freezing."""
     allow_set = {a.strip().lower() for a in current_allowlist if a.strip()}
@@ -308,7 +311,8 @@ def discover_selectable_apps(
                 if "." in slug:
                     autostart_tokens.add(slug.rsplit(".", 1)[-1])
 
-    desktop_map = _scan_desktop_entries(desktop_dirs=desktop_dirs)
+    if desktop_map is None:
+        desktop_map = _scan_desktop_entries(desktop_dirs=desktop_dirs)
     entries: dict[str, tuple[str, bool, str]] = {}
 
     for cls, (name, icon_name) in desktop_map.items():
@@ -379,7 +383,7 @@ def build_tracked_unit_items(
             disp, icon = desktop_map[low]
             return raw_cls, disp, icon or low
         for dcls, (dname, dicon) in desktop_map.items():
-            if low and (dcls.endswith(f".{low}") or low in dcls):
+            if low and (dcls.endswith(f".{low}") or low.endswith(f".{dcls}")):
                 return raw_cls, dname, dicon or low
         pretty = format_friendly_app_name(raw_cls, desktop_map) if raw_cls else unit_name
         return raw_cls or unit_name, pretty, low
@@ -498,14 +502,66 @@ def _ensure_config_text(cfg_path: Path) -> str:
     )
 
 
+_TOML_HEADER_LINE_RE = r"^\[[^\]]+\][ \t]*(?:#[^\n]*)?$"
+_PROFILE_NAME_RE = re.compile(r"^[a-z0-9_.-]+$")
+
+
 def _insert_into_root_toml(text: str, snippet: str) -> str:
     """Insert a root-level TOML key/block above the first [table] header if one exists."""
-    m = re.search(r"(?m)^\[[^\]]+\]\s*$", text)
+    m = re.search(rf"(?m){_TOML_HEADER_LINE_RE}", text)
     if m:
         before = text[: m.start()].rstrip()
         after = text[m.start() :]
         return before + "\n" + snippet.strip() + "\n\n" + after
     return text.rstrip() + "\n" + snippet.strip() + "\n"
+
+
+def _replace_root_allowlist_array(text: str, replacement: str) -> tuple[str, int]:
+    """Replace root-level `allowlist = [...]` safely respecting strings and `#` comments."""
+    m_table = re.search(rf"(?m){_TOML_HEADER_LINE_RE}", text)
+    root_end = m_table.start() if m_table else len(text)
+    head = text[:root_end]
+    m_start = re.search(r"(?m)^allowlist[ \t]*=[ \t]*\[", head)
+    if not m_start:
+        return text, 0
+
+    i = m_start.end() - 1
+    depth = 0
+    in_basic = False
+    in_literal = False
+    in_comment = False
+    escaped = False
+    n = len(head)
+    while i < n:
+        ch = head[i]
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+        elif in_basic:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_basic = False
+        elif in_literal:
+            if ch == "'":
+                in_literal = False
+        else:
+            if ch == "#":
+                in_comment = True
+            elif ch == '"':
+                in_basic = True
+            elif ch == "'":
+                in_literal = True
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    return text[: m_start.start()] + replacement + text[i + 1 :], 1
+        i += 1
+    return text, 0
 
 
 def _render_toml_scalar(value: bool | str | int | float) -> str:
@@ -524,7 +580,7 @@ def _apply_app_modes_section(text: str, app_modes: dict[str, str]) -> str:
         if k.strip() and v.strip().lower() in ("fullscreen", "unfocused")
     }
     without = re.sub(
-        r"(?ms)^\[app_modes\]\s*\n.*?(?=^\[[^\]]+\]\s*$|\Z)",
+        rf"(?ms)^\[app_modes\][ \t]*(?:#[^\n]*)?(?:\n.*?|\Z)(?={_TOML_HEADER_LINE_RE}|\Z)",
         "",
         text,
     ).rstrip()
@@ -544,7 +600,7 @@ def _apply_app_delays_section(text: str, app_delays: dict[str, int]) -> str:
         if k.strip() and not isinstance(v, bool) and isinstance(v, int) and v >= 0
     }
     without = re.sub(
-        r"(?ms)^\[app_delays\]\s*\n.*?(?=^\[[^\]]+\]\s*$|\Z)",
+        rf"(?ms)^\[app_delays\][ \t]*(?:#[^\n]*)?(?:\n.*?|\Z)(?={_TOML_HEADER_LINE_RE}|\Z)",
         "",
         text,
     ).rstrip()
@@ -567,6 +623,8 @@ def save_profile_override(
     if not pname or pname in ("default", "base"):
         set_config_key(cfg_path, key, value)
         return
+    if not _PROFILE_NAME_RE.match(pname):
+        raise ValueError(f"Invalid profile name: {profile_name!r}")
 
     text = _ensure_config_text(cfg_path)
     header = f"[profiles.{pname}]"
@@ -574,20 +632,25 @@ def save_profile_override(
     line = f"{key} = {rendered}"
 
     section_re = re.compile(
-        rf"(?ms)^({re.escape(header)}\s*\n)(.*?)(?=^\[[^\]]+\]\s*$|\Z)"
+        rf"(?ms)^({re.escape(header)}[ \t]*(?:#[^\n]*)?\n)(.*?)(?={_TOML_HEADER_LINE_RE}|\Z)"
     )
     m = section_re.search(text)
     if m:
         body = m.group(2)
-        key_re = rf"(?m)^{re.escape(key)}\s*=\s*.*$"
-        new_body, count = re.subn(key_re, line, body, count=1)
+        key_re = rf"(?m)^{re.escape(key)}[ \t]*=.*$"
+        new_body, count = re.subn(key_re, lambda _m: line, body, count=1)
         if count == 0:
             new_body = body.rstrip() + ("\n" if body.strip() else "") + line + "\n"
         if not new_body.endswith("\n\n") and m.end() < len(text):
             new_body = new_body.rstrip() + "\n\n"
         updated = text[: m.start(2)] + new_body + text[m.end(2) :]
     else:
-        updated = text.rstrip() + f"\n\n{header}\n{line}\n"
+        seed: dict[str, Any] = {}
+        if pname in DEFAULT_PROFILES:
+            seed.update(DEFAULT_PROFILES[pname].to_dict())
+        seed[key] = value
+        body_lines = "\n".join(f"{k} = {_render_toml_scalar(v)}" for k, v in seed.items())
+        updated = text.rstrip() + f"\n\n{header}\n{body_lines}\n"
 
     _atomic_write_and_validate_config(cfg_path, updated)
 
@@ -602,7 +665,7 @@ def save_allowlist_to_config(cfg_path: Path, allowlist: list[str]) -> list[str]:
         replacement = "allowlist = []"
 
     text = _ensure_config_text(cfg_path)
-    updated, count = re.subn(r"(?ms)^allowlist\s*=\s*\[.*?\]", replacement, text, count=1)
+    updated, count = _replace_root_allowlist_array(text, replacement)
     if count == 0:
         updated = _insert_into_root_toml(text, replacement)
     _atomic_write_and_validate_config(cfg_path, updated)
@@ -639,7 +702,7 @@ def save_allowlist_and_overrides_to_config(
         replacement = "allowlist = []"
 
     text = _ensure_config_text(cfg_path)
-    updated, count = re.subn(r"(?ms)^allowlist\s*=\s*\[.*?\]", replacement, text, count=1)
+    updated, count = _replace_root_allowlist_array(text, replacement)
     if count == 0:
         updated = _insert_into_root_toml(text, replacement)
     updated = _apply_app_modes_section(updated, cleaned_modes)
@@ -665,12 +728,12 @@ def set_config_key(cfg_path: Path, key: str, value: bool | str | int | float) ->
     """Update or append a root-level scalar key in config.toml safely with validation."""
     rendered = _render_toml_scalar(value)
     text = _ensure_config_text(cfg_path)
-    m_table = re.search(r"(?m)^\[[^\]]+\]\s*$", text)
+    m_table = re.search(rf"(?m){_TOML_HEADER_LINE_RE}", text)
     head = text[: m_table.start()] if m_table else text
     tail = text[m_table.start() :] if m_table else ""
-    pattern = rf"(?m)^{re.escape(key)}\s*=\s*.*$"
+    pattern = rf"(?m)^{re.escape(key)}[ \t]*=.*$"
     line = f"{key} = {rendered}"
-    new_head, count = re.subn(pattern, line, head, count=1)
+    new_head, count = re.subn(pattern, lambda _m: line, head, count=1)
     if count == 0:
         updated = _insert_into_root_toml(text, line)
     else:
@@ -699,6 +762,7 @@ def run_kdialog_picker(
         "--separate-output",
         "--checklist",
         "Select background apps eligible to be frozen (core system apps are always protected):",
+        "--",
     ]
     for app in apps:
         tag = app.resource_class
@@ -1474,9 +1538,12 @@ def _run_frozen_postponed_view(
     renderer.clear_all()
     status_cache.invalidate()
     stdscr.timeout(1000)
+    pending_status: dict[str, Any] | None = None
 
     while True:
-        status = status_cache.get()
+        status = pending_status if pending_status is not None else status_cache.get()
+        pending_status = None
+        status_sig = json.dumps(status, sort_keys=True, default=str)
         all_items = build_tracked_unit_items(status, desktop_map)
         mon_units = {
             str(u.get("unit") or ""): u
@@ -1766,13 +1833,25 @@ def _run_frozen_postponed_view(
             base_timeout_ms=1000,
         )
 
+        last_render_key = (status_sig, tab_idx, cursor, scroll, max_y, max_x, toast.current())
         ch = stdscr.getch()
         if ch == -1:
             if icon_pending_settle:
                 icon_pending_settle = False
                 last_raster_mono = 0.0
                 stdscr.timeout(1000)
-            continue
+                continue
+            while ch == -1:
+                next_status = status_cache.get()
+                next_sig = json.dumps(next_status, sort_keys=True, default=str)
+                cur_my, cur_mx = stdscr.getmaxyx()
+                next_key = (next_sig, tab_idx, cursor, scroll, cur_my, cur_mx, toast.current())
+                if next_key != last_render_key:
+                    pending_status = next_status
+                    break
+                ch = stdscr.getch()
+            if ch == -1:
+                continue
         if ch == curses.KEY_RESIZE:
             renderer.clear_all()
             force_gfx = True
@@ -1878,10 +1957,14 @@ def _run_curses_app_picker(
     caps: TerminalCapabilities,
     renderer: TerminalImageRenderer,
     tray_units: list[str] | None = None,
+    desktop_map: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[bool, str]:
     cfg = load_config(cfg_path)
     apps = discover_selectable_apps(
-        cfg.allowlist, tracked_classes=tracked_classes, tray_units=tray_units
+        cfg.allowlist,
+        tracked_classes=tracked_classes,
+        tray_units=tray_units,
+        desktop_map=desktop_map,
     )
     selected: set[str] = {a.resource_class for a in apps if a.selected}
     app_modes: dict[str, str] = dict(cfg.app_modes)
@@ -2288,11 +2371,15 @@ def _run_profiles_view(
     scroll = 0
     toast = _Toast()
     status_cache.invalidate()
+    cfg = load_config(cfg_path)
+    cfg_dirty = False
 
     while True:
         stdscr.timeout(1000)
         status = status_cache.get()
-        cfg = load_config(cfg_path)
+        if cfg_dirty:
+            cfg = load_config(cfg_path)
+            cfg_dirty = False
         all_profs = cfg.all_profiles()
         profile_names = ["default"] + sorted(all_profs.keys())
 
@@ -2452,6 +2539,7 @@ def _run_profiles_view(
             new_auto = not cfg.auto_power_profiles
             set_config_key(cfg_path, "auto_power_profiles", new_auto)
             ok, msg = do_reload()
+            cfg_dirty = True
             status_cache.invalidate()
             toast.show(
                 f"Auto AC/Battery switching -> {'ON' if new_auto else 'OFF'}. {msg}",
@@ -2462,18 +2550,21 @@ def _run_profiles_view(
             set_config_key(cfg_path, "auto_power_profiles", False)
             set_config_key(cfg_path, "active_profile", chosen)
             ok, msg = do_reload()
+            cfg_dirty = True
             status_cache.invalidate()
             toast.show(f"Activated profile '{chosen}' (manual). {msg}", "ok" if ok else "warn")
         elif ch == ord("1"):
             chosen = profile_names[cursor]
             set_config_key(cfg_path, "ac_profile", chosen)
             ok, msg = do_reload()
+            cfg_dirty = True
             status_cache.invalidate()
             toast.show(f"Plugged-In (AC) profile -> '{chosen}'. {msg}", "ok" if ok else "warn")
         elif ch == ord("2"):
             chosen = profile_names[cursor]
             set_config_key(cfg_path, "battery_profile", chosen)
             ok, msg = do_reload()
+            cfg_dirty = True
             status_cache.invalidate()
             toast.show(f"Battery profile -> '{chosen}'. {msg}", "ok" if ok else "warn")
         elif ch in (ord("m"), ord("M")):
@@ -2486,6 +2577,7 @@ def _run_profiles_view(
             nxt_mode = "fullscreen" if cur_mode == "unfocused" else "unfocused"
             save_profile_override(cfg_path, chosen, "trigger_mode", nxt_mode)
             ok, msg = do_reload()
+            cfg_dirty = True
             status_cache.invalidate()
             toast.show(f"Profile '{chosen}' mode -> {nxt_mode}. {msg}", "ok" if ok else "warn")
         elif ch in (ord("d"), ord("D")):
@@ -2502,6 +2594,7 @@ def _run_profiles_view(
             nxt_del = cycle_app_delay(cur_del) or PER_APP_DELAY_PRESETS[0]
             save_profile_override(cfg_path, chosen, "debounce_seconds", nxt_del)
             ok, msg = do_reload()
+            cfg_dirty = True
             status_cache.invalidate()
             toast.show(f"Profile '{chosen}' delay -> {nxt_del}s. {msg}", "ok" if ok else "warn")
 
@@ -3027,31 +3120,94 @@ def _run_doctor_view(
 # ---------------------------------------------------------------------------
 
 
+_PROFILE_OVERRIDABLE_KEYS = frozenset(
+    {
+        "trigger_mode",
+        "debounce_seconds",
+        "dry_run",
+        "skip_if_playing_audio",
+        "skip_if_busy",
+        "busy_cpu_percent",
+        "busy_io_write_kbps",
+        "skip_if_inhibited",
+        "skip_tray_only_apps",
+        "skip_visible_windows",
+        "keep_other_monitor_fullscreen",
+        "skip_fuse_mounts",
+        "ipc_guard_mode",
+    }
+)
+
+
+def _apply_settings_key_update(
+    cfg_path: Path,
+    status: dict[str, Any],
+    key: str,
+    compute_next: Callable[[Any], Any],
+) -> tuple[Any, str]:
+    """Update a setting in the active profile if overridden there, else in root config."""
+    cfg = load_config(cfg_path)
+    active_prof = str(status.get("active_profile") or cfg.active_profile or "default").strip().lower()
+    if active_prof not in ("", "default", "base") and key in _PROFILE_OVERRIDABLE_KEYS:
+        prof = cfg.all_profiles().get(active_prof)
+        if prof is not None and getattr(prof, key, None) is not None:
+            new_val = compute_next(getattr(prof, key))
+            save_profile_override(cfg_path, active_prof, key, new_val)
+            return new_val, active_prof
+    new_val = compute_next(getattr(cfg, key))
+    set_config_key(cfg_path, key, new_val)
+    return new_val, "default"
+
+
 def _build_settings_items(
     status: dict[str, Any],
     *,
     guards_expanded: bool,
     unicode_ok: bool,
     theme_name: str = DEFAULT_THEME_NAME,
+    cfg: Config | None = None,
 ) -> list[tuple[str, str, str, str, bool]]:
     """Build rows: (key, label, badge, action_id, is_subitem)."""
-    mode = str(status.get("trigger_mode") or "unfocused")
-    debounce = int(status.get("debounce_seconds") or 5)
-    dry = bool(status.get("dry_run"))
-    audio_on = bool(status.get("skip_if_playing_audio", True))
-    busy_on = bool(status.get("skip_if_busy", True))
-    inh_on = bool(status.get("skip_if_inhibited", True))
-    tray_on = bool(status.get("skip_tray_only_apps", True))
-    ipc_mode = str(status.get("ipc_guard_mode") or "wake").strip().lower()
+    effective: dict[str, Any] = dict(status)
+    if cfg is not None and not status.get("daemon_running"):
+        cfg_defaults: dict[str, Any] = {
+            "trigger_mode": cfg.trigger_mode,
+            "debounce_seconds": cfg.debounce_seconds,
+            "dry_run": cfg.dry_run,
+            "skip_if_playing_audio": cfg.skip_if_playing_audio,
+            "skip_if_busy": cfg.skip_if_busy,
+            "skip_if_inhibited": cfg.skip_if_inhibited,
+            "skip_tray_only_apps": cfg.skip_tray_only_apps,
+            "ipc_guard_mode": cfg.ipc_guard_mode,
+            "keep_other_monitor_fullscreen": cfg.keep_other_monitor_fullscreen,
+            "skip_fuse_mounts": cfg.skip_fuse_mounts,
+            "skip_visible_windows": cfg.skip_visible_windows,
+            "monitor_stats": cfg.monitor_stats,
+            "active_profile": cfg.active_profile,
+            "auto_power_profiles": cfg.auto_power_profiles,
+        }
+        for k, v in cfg_defaults.items():
+            if k not in effective or effective[k] is None:
+                effective[k] = v
+
+    mode = str(effective.get("trigger_mode") or "unfocused")
+    raw_debounce = effective.get("debounce_seconds")
+    debounce = int(raw_debounce) if raw_debounce is not None else 5
+    dry = bool(effective.get("dry_run"))
+    audio_on = bool(effective.get("skip_if_playing_audio", True))
+    busy_on = bool(effective.get("skip_if_busy", True))
+    inh_on = bool(effective.get("skip_if_inhibited", True))
+    tray_on = bool(effective.get("skip_tray_only_apps", True))
+    ipc_mode = str(effective.get("ipc_guard_mode") or "wake").strip().lower()
     ipc_badge = format_ipc_guard_badge(ipc_mode)
-    other_mon_on = bool(status.get("keep_other_monitor_fullscreen", True))
-    fuse_on = bool(status.get("skip_fuse_mounts", True))
-    vis_on = bool(status.get("skip_visible_windows", False))
-    mon_on = bool(status.get("monitor_stats", False))
-    prof = str(status.get("active_profile") or "default")
-    auto_pwr = bool(status.get("auto_power_profiles", False))
+    other_mon_on = bool(effective.get("keep_other_monitor_fullscreen", True))
+    fuse_on = bool(effective.get("skip_fuse_mounts", True))
+    vis_on = bool(effective.get("skip_visible_windows", False))
+    mon_on = bool(effective.get("monitor_stats", False))
+    prof = str(effective.get("active_profile") or "default")
+    auto_pwr = bool(effective.get("auto_power_profiles", False))
     prof_badge = f"{prof} (auto)" if auto_pwr else prof
-    guards_txt, _ = _format_guards_summary(status, unicode_ok=unicode_ok)
+    guards_txt, _ = _format_guards_summary(effective, unicode_ok=unicode_ok)
     arrow = ("▾" if guards_expanded else "▸") if unicode_ok else ("v" if guards_expanded else ">")
     nav_arrow = "▸" if unicode_ok else ">"
 
@@ -3221,26 +3377,33 @@ def _run_settings_view(
             status_cache.invalidate()
             toast.show(msg, "ok" if ok else "err")
             return True
+        cur_status = status_cache.get()
         if action_id == "switch_mode":
-            cfg = load_config(cfg_path)
-            new_mode = "fullscreen" if cfg.trigger_mode == "unfocused" else "unfocused"
-            set_config_key(cfg_path, "trigger_mode", new_mode)
+            new_mode, _ = _apply_settings_key_update(
+                cfg_path,
+                cur_status,
+                "trigger_mode",
+                lambda cur: "fullscreen" if cur == "unfocused" else "unfocused",
+            )
             ok, reload_msg = do_reload()
             status_cache.invalidate()
             toast.show(f"Trigger mode -> {new_mode}. {reload_msg}", "ok" if ok else "warn")
             return True
         if action_id == "cycle_debounce":
-            cfg = load_config(cfg_path)
-            new_sec = cycle_debounce_seconds(cfg.debounce_seconds)
-            set_config_key(cfg_path, "debounce_seconds", new_sec)
+            new_sec, _ = _apply_settings_key_update(
+                cfg_path,
+                cur_status,
+                "debounce_seconds",
+                cycle_debounce_seconds,
+            )
             ok, reload_msg = do_reload()
             status_cache.invalidate()
             toast.show(f"Freeze delay -> {new_sec}s. {reload_msg}", "ok" if ok else "warn")
             return True
         if action_id == "toggle_dry_run":
-            cfg = load_config(cfg_path)
-            new_val = not cfg.dry_run
-            set_config_key(cfg_path, "dry_run", new_val)
+            new_val, _ = _apply_settings_key_update(
+                cfg_path, cur_status, "dry_run", lambda cur: not cur
+            )
             ok, reload_msg = do_reload()
             status_cache.invalidate()
             toast.show(f"Dry-run -> {'ON' if new_val else 'OFF'}. {reload_msg}", "ok" if ok else "warn")
@@ -3258,41 +3421,41 @@ def _run_settings_view(
             )
             return True
         if action_id == "toggle_audio":
-            cfg = load_config(cfg_path)
-            new_val = not cfg.skip_if_playing_audio
-            set_config_key(cfg_path, "skip_if_playing_audio", new_val)
+            new_val, _ = _apply_settings_key_update(
+                cfg_path, cur_status, "skip_if_playing_audio", lambda cur: not cur
+            )
             ok, reload_msg = do_reload()
             status_cache.invalidate()
             toast.show(f"Audio guard -> {'ON' if new_val else 'OFF'}. {reload_msg}", "ok" if ok else "warn")
             return True
         if action_id == "toggle_busy":
-            cfg = load_config(cfg_path)
-            new_val = not cfg.skip_if_busy
-            set_config_key(cfg_path, "skip_if_busy", new_val)
+            new_val, _ = _apply_settings_key_update(
+                cfg_path, cur_status, "skip_if_busy", lambda cur: not cur
+            )
             ok, reload_msg = do_reload()
             status_cache.invalidate()
             toast.show(f"Busy guard -> {'ON' if new_val else 'OFF'}. {reload_msg}", "ok" if ok else "warn")
             return True
         if action_id == "toggle_inhibited":
-            cfg = load_config(cfg_path)
-            new_val = not cfg.skip_if_inhibited
-            set_config_key(cfg_path, "skip_if_inhibited", new_val)
+            new_val, _ = _apply_settings_key_update(
+                cfg_path, cur_status, "skip_if_inhibited", lambda cur: not cur
+            )
             ok, reload_msg = do_reload()
             status_cache.invalidate()
             toast.show(f"Inhibitor guard -> {'ON' if new_val else 'OFF'}. {reload_msg}", "ok" if ok else "warn")
             return True
         if action_id == "toggle_tray":
-            cfg = load_config(cfg_path)
-            new_val = not cfg.skip_tray_only_apps
-            set_config_key(cfg_path, "skip_tray_only_apps", new_val)
+            new_val, _ = _apply_settings_key_update(
+                cfg_path, cur_status, "skip_tray_only_apps", lambda cur: not cur
+            )
             ok, reload_msg = do_reload()
             status_cache.invalidate()
             toast.show(f"Closed-to-tray guard -> {'ON' if new_val else 'OFF'}. {reload_msg}", "ok" if ok else "warn")
             return True
         if action_id == "cycle_ipc_guard":
-            cfg = load_config(cfg_path)
-            new_mode = cycle_ipc_guard_mode(cfg.ipc_guard_mode)
-            set_config_key(cfg_path, "ipc_guard_mode", new_mode)
+            new_mode, _ = _apply_settings_key_update(
+                cfg_path, cur_status, "ipc_guard_mode", cycle_ipc_guard_mode
+            )
             ok, reload_msg = do_reload()
             status_cache.invalidate()
             desc_map = {
@@ -3307,9 +3470,9 @@ def _run_settings_view(
             )
             return True
         if action_id == "toggle_other_monitor_fs":
-            cfg = load_config(cfg_path)
-            new_val = not cfg.keep_other_monitor_fullscreen
-            set_config_key(cfg_path, "keep_other_monitor_fullscreen", new_val)
+            new_val, _ = _apply_settings_key_update(
+                cfg_path, cur_status, "keep_other_monitor_fullscreen", lambda cur: not cur
+            )
             ok, reload_msg = do_reload()
             status_cache.invalidate()
             toast.show(
@@ -3318,9 +3481,9 @@ def _run_settings_view(
             )
             return True
         if action_id == "toggle_fuse":
-            cfg = load_config(cfg_path)
-            new_val = not cfg.skip_fuse_mounts
-            set_config_key(cfg_path, "skip_fuse_mounts", new_val)
+            new_val, _ = _apply_settings_key_update(
+                cfg_path, cur_status, "skip_fuse_mounts", lambda cur: not cur
+            )
             ok, reload_msg = do_reload()
             status_cache.invalidate()
             toast.show(
@@ -3329,9 +3492,9 @@ def _run_settings_view(
             )
             return True
         if action_id == "toggle_visible":
-            cfg = load_config(cfg_path)
-            new_val = not cfg.skip_visible_windows
-            set_config_key(cfg_path, "skip_visible_windows", new_val)
+            new_val, _ = _apply_settings_key_update(
+                cfg_path, cur_status, "skip_visible_windows", lambda cur: not cur
+            )
             ok, reload_msg = do_reload()
             status_cache.invalidate()
             toast.show(
@@ -3344,11 +3507,18 @@ def _run_settings_view(
     while True:
         stdscr.timeout(1000)
         status = status_cache.get()
+        cfg_fallback: Config | None = None
+        if not status.get("daemon_running"):
+            try:
+                cfg_fallback = load_config(cfg_path)
+            except Exception:
+                cfg_fallback = None
         items = _build_settings_items(
             status,
             guards_expanded=guards_expanded,
             unicode_ok=caps.unicode,
             theme_name=theme.name,
+            cfg=cfg_fallback,
         )
 
         stdscr.erase()
@@ -3661,7 +3831,7 @@ def run_tui(
         # First-startup prompt for Live CPU/RAM Monitor (asked once, default OFF)
         try:
             init_cfg = load_config(cfg_path)
-            if not init_cfg.monitor_prompted:
+            if not init_cfg.monitor_prompted and not init_cfg.monitor_stats:
                 ok_p, msg_p = _run_monitor_first_run_prompt(
                     stdscr,
                     cfg_path=cfg_path,
@@ -3741,6 +3911,7 @@ def run_tui(
                     caps=caps,
                     renderer=renderer,
                     tray_units=tray_u,
+                    desktop_map=desktop_map,
                 )
                 status_cache.invalidate()
                 toast.show(msg, "ok" if ok else "info")

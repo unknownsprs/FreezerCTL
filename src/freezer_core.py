@@ -1301,6 +1301,82 @@ class NoOpFuseMountInspector:
         return False
 
 
+@dataclasses.dataclass(frozen=True)
+class _UnitFdScan:
+    pids: frozenset[int]
+    has_fuse: bool
+    socket_inodes: frozenset[int]
+    active_downloads: tuple[str, ...]
+    fd_unreadable_pids: int
+
+
+def _scan_unit_cgroup_fds(
+    backend: SystemdBackend,
+    unit_name: str,
+    *,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    proc_root: Path = Path("/proc"),
+    max_fds_per_pid: int | None = None,
+) -> _UnitFdScan | None:
+    cg_rel = backend.get_control_group(unit_name)
+    if not cg_rel:
+        return None
+    cg_dir = cgroup_root / cg_rel.lstrip("/")
+    if not cg_dir.is_dir():
+        return None
+
+    pids: set[int] = set()
+    try:
+        for procs_file in cg_dir.rglob("cgroup.procs"):
+            try:
+                for line in procs_file.read_text(encoding="utf-8").splitlines():
+                    pid = _coerce_pid(line.strip())
+                    if pid is not None:
+                        pids.add(pid)
+            except OSError:
+                continue
+    except OSError:
+        return None
+
+    has_fuse = False
+    socket_inodes: set[int] = set()
+    downloads: list[str] = []
+    fd_unreadable_pids = 0
+
+    for pid in pids:
+        fd_dir = proc_root / str(pid) / "fd"
+        try:
+            with os.scandir(fd_dir) as entries:
+                for idx, entry in enumerate(entries):
+                    if max_fds_per_pid is not None and idx >= max_fds_per_pid:
+                        break
+                    try:
+                        target = os.readlink(entry.path)
+                    except OSError:
+                        continue
+                    if not has_fuse and (target == "/dev/fuse" or target.startswith("/dev/fuse ")):
+                        has_fuse = True
+                    elif target.startswith("socket:[") and target.endswith("]"):
+                        try:
+                            socket_inodes.add(int(target[8:-1]))
+                        except ValueError:
+                            pass
+                    elif not downloads and is_active_download_path(target):
+                        downloads.append(os.path.basename(target))
+        except PermissionError:
+            fd_unreadable_pids += 1
+        except OSError:
+            continue
+
+    return _UnitFdScan(
+        pids=frozenset(pids),
+        has_fuse=has_fuse,
+        socket_inodes=frozenset(socket_inodes),
+        active_downloads=tuple(downloads),
+        fd_unreadable_pids=fd_unreadable_pids,
+    )
+
+
 class LinuxFuseMountInspector:
     """Detects units whose cgroup hosts a live FUSE server (/dev/fuse).
 
@@ -1323,7 +1399,9 @@ class LinuxFuseMountInspector:
         self.cgroup_root = cgroup_root
         self.proc_root = proc_root
 
-    def unit_hosts_fuse_mount(self, unit_name: str) -> bool:
+    def unit_hosts_fuse_mount(self, unit_name: str, *, fd_scan: _UnitFdScan | None = None) -> bool:
+        if fd_scan is not None:
+            return fd_scan.has_fuse
         cg_rel = self.backend.get_control_group(unit_name)
         if not cg_rel:
             return False
@@ -1755,10 +1833,17 @@ class LinuxIpcSocketInspector:
     """Inspects unit-owned local Unix and TCP/UDP server sockets for IPC/LAN traffic."""
 
     def __init__(
-        self, backend: SystemdBackend, max_fds_per_pid: int | None = None, inode_cache_ttl: float = 5.0
+        self,
+        backend: SystemdBackend,
+        max_fds_per_pid: int | None = None,
+        inode_cache_ttl: float = 5.0,
+        cgroup_root: Path = Path("/sys/fs/cgroup"),
+        proc_root: Path = Path("/proc"),
     ) -> None:
         self.backend = backend
         self.max_fds_per_pid = max_fds_per_pid
+        self.cgroup_root = cgroup_root
+        self.proc_root = proc_root
         self._inode_cache: dict[str, tuple[float, set[int]]] = {}
         self._inode_cache_ttl: float = max(0.0, float(inode_cache_ttl))
 
@@ -1769,7 +1854,7 @@ class LinuxIpcSocketInspector:
         cg_rel = self.backend.get_control_group(unit_name)
         if not cg_rel:
             return set()
-        cg_dir = Path("/sys/fs/cgroup") / cg_rel.lstrip("/")
+        cg_dir = self.cgroup_root / cg_rel.lstrip("/")
         if not cg_dir.is_dir():
             return set()
         pids: set[int] = set()
@@ -1794,7 +1879,7 @@ class LinuxIpcSocketInspector:
                 return cached[1]
         inodes: set[int] = set()
         for pid in self._collect_unit_pids(unit_name):
-            fd_dir = Path(f"/proc/{pid}/fd")
+            fd_dir = self.proc_root / str(pid) / "fd"
             try:
                 with os.scandir(fd_dir) as entries:
                     count = 0
@@ -1817,8 +1902,10 @@ class LinuxIpcSocketInspector:
             self._inode_cache[unit_name] = (now, inodes)
         return inodes
 
-    def unit_has_listening_service(self, unit_name: str) -> str | None:
-        inodes = self._collect_unit_socket_inodes(unit_name)
+    def unit_has_listening_service(
+        self, unit_name: str, *, fd_scan: _UnitFdScan | None = None
+    ) -> str | None:
+        inodes = set(fd_scan.socket_inodes) if fd_scan is not None else self._collect_unit_socket_inodes(unit_name)
         if not inodes:
             return None
 
@@ -2227,7 +2314,13 @@ class LinuxActivityInspector:
         self.proc_root = proc_root
         self._logged_eacces_units: set[str] = set()
 
-    def snapshot_unit(self, unit_name: str) -> UnitActivitySnapshot | None:
+    def snapshot_unit(
+        self,
+        unit_name: str,
+        *,
+        check_downloads: bool = True,
+        fd_scan: _UnitFdScan | None = None,
+    ) -> UnitActivitySnapshot | None:
         cg_rel = self.backend.get_control_group(unit_name)
         if not cg_rel:
             return None
@@ -2243,24 +2336,27 @@ class LinuxActivityInspector:
         except OSError:
             pass
 
-        pids: set[int] = set()
-        try:
-            for procs_file in cg_dir.rglob("cgroup.procs"):
-                try:
-                    for line in procs_file.read_text(encoding="utf-8").splitlines():
-                        pid = _coerce_pid(line.strip())
-                        if pid is not None:
-                            pids.add(pid)
-                except OSError:
-                    continue
-        except OSError:
-            pass
+        if fd_scan is not None:
+            pids: set[int] = set(fd_scan.pids)
+        else:
+            pids = set()
+            try:
+                for procs_file in cg_dir.rglob("cgroup.procs"):
+                    try:
+                        for line in procs_file.read_text(encoding="utf-8").splitlines():
+                            pid = _coerce_pid(line.strip())
+                            if pid is not None:
+                                pids.add(pid)
+                    except OSError:
+                        continue
+            except OSError:
+                pass
 
         total_read = 0
         total_write = 0
         io_unreadable_pids = 0
-        fd_unreadable_pids = 0
-        downloads: list[str] = []
+        fd_unreadable_pids = fd_scan.fd_unreadable_pids if fd_scan is not None else 0
+        downloads: list[str] = list(fd_scan.active_downloads) if (fd_scan is not None and check_downloads) else []
 
         for pid in pids:
             try:
@@ -2274,7 +2370,7 @@ class LinuxActivityInspector:
             except OSError:
                 pass
 
-            if not downloads:
+            if check_downloads and fd_scan is None and not downloads:
                 fd_dir = self.proc_root / str(pid) / "fd"
                 try:
                     with os.scandir(fd_dir) as entries:
@@ -3924,7 +4020,10 @@ class FreezerController:
     def _capture_activity_baseline(self, unit_name: str) -> None:
         if not self.effective_config.skip_if_busy:
             return
-        snap = self.activity_inspector.snapshot_unit(unit_name)
+        if isinstance(self.activity_inspector, LinuxActivityInspector):
+            snap = self.activity_inspector.snapshot_unit(unit_name, check_downloads=False)
+        else:
+            snap = self.activity_inspector.snapshot_unit(unit_name)
         if snap is not None:
             self._activity_baselines[unit_name] = snap
 
@@ -4182,7 +4281,7 @@ class FreezerController:
         self.postponed_units[unit_name] = guard_reason
         if fresh_snapshot is not None:
             self._activity_baselines[unit_name] = fresh_snapshot
-        else:
+        elif not (guard_reason.startswith("refreshing ") and unit_name in self._activity_baselines):
             self._capture_activity_baseline(unit_name)
 
         if not same_category:
@@ -4248,11 +4347,6 @@ class FreezerController:
             return self._postpone_unit(unit_name, resource_class, "recent IPC/tray activity")
         self._ipc_cooldown_until.pop(unit_name, None)
 
-        if eff.skip_fuse_mounts and self.fuse_inspector.unit_hosts_fuse_mount(unit_name):
-            return self._postpone_unit(
-                unit_name, resource_class, "hosts active FUSE mount (AppImage/FUSE)"
-            )
-
         if eff.keep_other_monitor_fullscreen and (
             self.other_monitor_fullscreen_pids or self.other_monitor_fullscreen_classes
         ):
@@ -4270,14 +4364,66 @@ class FreezerController:
                 )
                 return self._postpone_unit(unit_name, resource_class, guard_msg)
 
-        resolved_tray: set[str] | None = tray_units
-        if resolved_tray is None and (eff.skip_tray_only_apps or eff.ipc_guard_mode == "keep_awake"):
+        # Trigger all stale non-blocking guard caches concurrently in one pass so
+        # staggered 2.0s/2.5s TTLs never livelock across 1s retries.
+        stale_guards: list[str] = []
+        if tray_units is None and (eff.skip_tray_only_apps or eff.ipc_guard_mode == "keep_awake"):
             tray_fresh_fn = getattr(self.tray_inspector, "is_cache_fresh", None)
             if callable(tray_fresh_fn) and not tray_fresh_fn():
                 trig = getattr(self.tray_inspector, "trigger_refresh", None)
                 if callable(trig):
                     trig()
-                return self._postpone_unit(unit_name, resource_class, "refreshing tray guard")
+                stale_guards.append("tray")
+        if eff.skip_if_playing_audio and audio_units is None:
+            audio_fresh_fn = getattr(self.audio_inspector, "is_cache_fresh", None)
+            if callable(audio_fresh_fn) and not audio_fresh_fn():
+                trig = getattr(self.audio_inspector, "trigger_refresh", None)
+                if callable(trig):
+                    trig()
+                stale_guards.append("audio")
+        if eff.skip_if_inhibited and (inhibited_units is None or inhibited_apps is None):
+            inh_fresh_fn = getattr(self.inhibitor_inspector, "is_cache_fresh", None)
+            if callable(inh_fresh_fn) and not inh_fresh_fn():
+                trig = getattr(self.inhibitor_inspector, "trigger_refresh", None)
+                if callable(trig):
+                    trig()
+                stale_guards.append("inhibitor")
+        if stale_guards:
+            refresh_msg = (
+                f"refreshing {stale_guards[0]} guard"
+                if len(stale_guards) == 1
+                else "refreshing safety guards"
+            )
+            return self._postpone_unit(unit_name, resource_class, refresh_msg)
+
+        # Share a single /proc/<pid>/fd walk across FUSE, keep_awake IPC, and download checks.
+        shared_fd_scan: _UnitFdScan | None = None
+        if eff.skip_fuse_mounts and isinstance(self.fuse_inspector, LinuxFuseMountInspector):
+            has_other_fd_guard = (
+                (eff.ipc_guard_mode == "keep_awake" and isinstance(self.ipc_inspector, LinuxIpcSocketInspector))
+                or (eff.skip_if_busy and isinstance(self.activity_inspector, LinuxActivityInspector))
+            )
+            if has_other_fd_guard:
+                shared_fd_scan = _scan_unit_cgroup_fds(
+                    self.fuse_inspector.backend,
+                    unit_name,
+                    cgroup_root=self.fuse_inspector.cgroup_root,
+                    proc_root=self.fuse_inspector.proc_root,
+                    max_fds_per_pid=self.fuse_inspector.max_fds_per_pid,
+                )
+
+        if eff.skip_fuse_mounts:
+            if shared_fd_scan is not None:
+                hosts_fuse = self.fuse_inspector.unit_hosts_fuse_mount(unit_name, fd_scan=shared_fd_scan)
+            else:
+                hosts_fuse = self.fuse_inspector.unit_hosts_fuse_mount(unit_name)
+            if hosts_fuse:
+                return self._postpone_unit(
+                    unit_name, resource_class, "hosts active FUSE mount (AppImage/FUSE)"
+                )
+
+        resolved_tray: set[str] | None = tray_units
+        if resolved_tray is None and (eff.skip_tray_only_apps or eff.ipc_guard_mode == "keep_awake"):
             t_set, t_avail = self._tray_units()
             resolved_tray = t_set if t_avail else None
 
@@ -4296,30 +4442,20 @@ class FreezerController:
                 )
             if unit_name in resolved_tray:
                 return self._postpone_unit(unit_name, resource_class, "tray app (keep awake)")
-            svc_reason = self.ipc_inspector.unit_has_listening_service(unit_name)
+            if shared_fd_scan is not None and isinstance(self.ipc_inspector, LinuxIpcSocketInspector):
+                svc_reason = self.ipc_inspector.unit_has_listening_service(unit_name, fd_scan=shared_fd_scan)
+            else:
+                svc_reason = self.ipc_inspector.unit_has_listening_service(unit_name)
             if svc_reason:
                 return self._postpone_unit(unit_name, resource_class, f"background service ({svc_reason})")
 
         if eff.skip_if_playing_audio:
-            if audio_units is None:
-                audio_fresh_fn = getattr(self.audio_inspector, "is_cache_fresh", None)
-                if callable(audio_fresh_fn) and not audio_fresh_fn():
-                    trig = getattr(self.audio_inspector, "trigger_refresh", None)
-                    if callable(trig):
-                        trig()
-                    return self._postpone_unit(unit_name, resource_class, "refreshing audio guard")
             resolved_audio = audio_units if audio_units is not None else self._active_audio_units()
             if unit_name in resolved_audio:
                 return self._postpone_unit(unit_name, resource_class, "active audio stream")
 
         if eff.skip_if_inhibited:
             if inhibited_units is None or inhibited_apps is None:
-                inh_fresh_fn = getattr(self.inhibitor_inspector, "is_cache_fresh", None)
-                if callable(inh_fresh_fn) and not inh_fresh_fn():
-                    trig = getattr(self.inhibitor_inspector, "trigger_refresh", None)
-                    if callable(trig):
-                        trig()
-                    return self._postpone_unit(unit_name, resource_class, "refreshing inhibitor guard")
                 resolved_inh_units, resolved_inh_apps = self._collect_inhibitor_context()
             else:
                 resolved_inh_units, resolved_inh_apps = inhibited_units, inhibited_apps
@@ -4331,7 +4467,10 @@ class FreezerController:
 
         if eff.skip_if_busy:
             before = self._activity_baselines.get(unit_name)
-            after = self.activity_inspector.snapshot_unit(unit_name)
+            if shared_fd_scan is not None and isinstance(self.activity_inspector, LinuxActivityInspector):
+                after = self.activity_inspector.snapshot_unit(unit_name, fd_scan=shared_fd_scan)
+            else:
+                after = self.activity_inspector.snapshot_unit(unit_name)
             if after is not None:
                 if after.active_download_files:
                     return self._postpone_unit(

@@ -204,6 +204,10 @@ class FreezerCTLDaemon:
         self._owner_id: int | None = None
         self._owns_bus_name: bool = False
         self._started_once: bool = False
+        self._exit_code: int = 0
+        self._enforce_kwin_sender: bool = True
+        self._kwin_bus_owner: str | None = None
+        self._kwin_owner_sub_id: int | None = None
         self._upower_sub_id: int | None = None
         self._tray_sub_ids: list[int] = []
         self._systemd_launch_sub_ids: list[int] = []
@@ -882,6 +886,90 @@ class FreezerCTLDaemon:
             LOGGER.warning("Passive D-Bus BecomeMonitor wake monitor unavailable: %s", exc)
             self._schedule_wake_reconnect()
 
+    _KWIN_ONLY_METHODS: frozenset[str] = frozenset(
+        {
+            "OnFocusChanged",
+            "OnWindowTracked",
+            "OnWindowClosed",
+            "OnWindowUnresponsive",
+            "OnWindowWake",
+            "OnVisibleWindowsChanged",
+            "OnMonitorStateChanged",
+            "SetExtraAllowlist",
+        }
+    )
+    _MAX_JSON_PAYLOAD_BYTES: int = 65536
+    _MAX_JSON_ITEMS: int = 512
+
+    def _refresh_kwin_bus_owner(self) -> str | None:
+        bus = getattr(self, "bus", None)
+        if bus is None:
+            return getattr(self, "_kwin_bus_owner", None)
+        try:
+            res = bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetNameOwner",
+                GLib.Variant("(s)", ("org.kde.KWin",)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                500,
+                None,
+            )
+            owner = str(res.unpack()[0]).strip()
+            self._kwin_bus_owner = owner or None
+        except Exception:
+            self._kwin_bus_owner = None
+        return self._kwin_bus_owner
+
+    def _on_kwin_owner_changed(
+        self,
+        _connection: Gio.DBusConnection,
+        _sender: str,
+        _object_path: str,
+        _interface_name: str,
+        _signal_name: str,
+        parameters: GLib.Variant,
+        *_extra: Any,
+    ) -> None:
+        try:
+            name, _old_owner, new_owner = parameters.unpack()
+            if str(name) == "org.kde.KWin":
+                self._kwin_bus_owner = str(new_owner).strip() or None
+        except Exception:
+            LOGGER.debug("Ignoring malformed NameOwnerChanged payload", exc_info=True)
+
+    def _subscribe_kwin_owner(self) -> None:
+        self._refresh_kwin_bus_owner()
+        bus = getattr(self, "bus", None)
+        if bus is None:
+            return
+        try:
+            self._kwin_owner_sub_id = int(
+                bus.signal_subscribe(
+                    "org.freedesktop.DBus",
+                    "org.freedesktop.DBus",
+                    "NameOwnerChanged",
+                    "/org/freedesktop/DBus",
+                    "org.kde.KWin",
+                    Gio.DBusSignalFlags.NONE,
+                    self._on_kwin_owner_changed,
+                )
+            )
+        except Exception as exc:
+            LOGGER.debug("Could not subscribe to KWin NameOwnerChanged: %s", exc)
+
+    def _is_authorized_kwin_sender(self, sender: str) -> bool:
+        if not getattr(self, "_enforce_kwin_sender", False):
+            return True
+        if not sender:
+            return False
+        owner = getattr(self, "_kwin_bus_owner", None)
+        if not owner:
+            owner = self._refresh_kwin_bus_owner()
+        return bool(owner and sender == owner)
+
     @staticmethod
     def _parse_json_window_items(raw_items: list[Any]) -> list[int | dict[str, Any]]:
         parsed: list[int | dict[str, Any]] = []
@@ -911,6 +999,17 @@ class FreezerCTLDaemon:
         invocation: Gio.DBusMethodInvocation,
     ) -> None:
         try:
+            if method_name in self._KWIN_ONLY_METHODS and not self._is_authorized_kwin_sender(_sender):
+                LOGGER.warning(
+                    "Rejected unauthorized D-Bus call %s from sender=%r",
+                    method_name,
+                    _sender,
+                )
+                invocation.return_dbus_error(
+                    f"{DBUS_IFACE}.AccessDenied",
+                    f"Method {method_name} is restricted to org.kde.KWin",
+                )
+                return
             if method_name == "OnFocusChanged":
                 pid, resource_class, is_fullscreen = parameters.unpack()
                 self.controller.on_focus_changed(int(pid), str(resource_class), bool(is_fullscreen))
@@ -952,19 +1051,33 @@ class FreezerCTLDaemon:
                 invocation.return_value(GLib.Variant("(s)", (inst_id,)))
             elif method_name == "OnVisibleWindowsChanged":
                 (pids_json,) = parameters.unpack()
-                raw_items = json.loads(str(pids_json))
+                raw_str = str(pids_json)
+                if len(raw_str) > self._MAX_JSON_PAYLOAD_BYTES:
+                    raise ValueError("OnVisibleWindowsChanged payload exceeds size limit")
+                raw_items = json.loads(raw_str)
                 if not isinstance(raw_items, list):
                     raise ValueError("pids_json must be a JSON array")
+                if len(raw_items) > self._MAX_JSON_ITEMS:
+                    raise ValueError("OnVisibleWindowsChanged payload exceeds item limit")
                 self.controller.on_visible_windows_changed(
                     self._parse_json_window_items(raw_items)
                 )
                 invocation.return_value(None)
             elif method_name == "OnMonitorStateChanged":
                 other_pids_json, fs_classes_json = parameters.unpack()
-                raw_other = json.loads(str(other_pids_json))
-                raw_fs_classes = json.loads(str(fs_classes_json))
+                raw_other_str = str(other_pids_json)
+                raw_fs_str = str(fs_classes_json)
+                if (
+                    len(raw_other_str) > self._MAX_JSON_PAYLOAD_BYTES
+                    or len(raw_fs_str) > self._MAX_JSON_PAYLOAD_BYTES
+                ):
+                    raise ValueError("OnMonitorStateChanged payload exceeds size limit")
+                raw_other = json.loads(raw_other_str)
+                raw_fs_classes = json.loads(raw_fs_str)
                 if not isinstance(raw_other, list) or not isinstance(raw_fs_classes, list):
                     raise ValueError("OnMonitorStateChanged arguments must be JSON arrays")
+                if len(raw_other) > self._MAX_JSON_ITEMS or len(raw_fs_classes) > self._MAX_JSON_ITEMS:
+                    raise ValueError("OnMonitorStateChanged payload exceeds item limit")
                 self.controller.on_monitor_state_changed(
                     self._parse_json_window_items(raw_other),
                     [str(c) for c in raw_fs_classes if isinstance(c, str)],
@@ -1042,6 +1155,7 @@ class FreezerCTLDaemon:
                 )
                 self.controller.thaw_all("startup_recovery")
 
+            self._subscribe_kwin_owner()
             self._subscribe_power_events()
             self._subscribe_tray_events()
             self._subscribe_systemd_launch_events()
@@ -1075,6 +1189,8 @@ class FreezerCTLDaemon:
 
     def _on_name_lost(self, _connection: Gio.DBusConnection | None, name: str) -> None:
         LOGGER.error("Lost or could not acquire D-Bus name %s; exiting", name)
+        if not getattr(self, "_shutting_down", False):
+            self._exit_code = 1
         self.loop.quit()
 
     def _handle_shutdown_signal(self, signum: int) -> bool:
@@ -1096,6 +1212,13 @@ class FreezerCTLDaemon:
             except Exception:
                 pass
             self._ipc_poll_timer_id = None
+        kwin_sub = getattr(self, "_kwin_owner_sub_id", None)
+        if kwin_sub is not None:
+            try:
+                self.bus.signal_unsubscribe(kwin_sub)
+            except Exception:
+                pass
+            self._kwin_owner_sub_id = None
         for sub_id in self._tray_sub_ids:
             try:
                 self.bus.signal_unsubscribe(sub_id)
@@ -1199,7 +1322,7 @@ class FreezerCTLDaemon:
             exit_code = 1
         finally:
             self._failsafe_cleanup("daemon_exit")
-        return exit_code
+        return exit_code or getattr(self, "_exit_code", 0)
 
 
 def main(argv: list[str] | None = None) -> int:

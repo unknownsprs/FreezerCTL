@@ -33,7 +33,14 @@ if [[ -z "${QDBUS_CMD}" ]] && ! command -v gdbus >/dev/null 2>&1; then
     exit 1
 fi
 
-if ! python3 -c "import gi; gi.require_version('Gio', '2.0'); from gi.repository import Gio, GLib" 2>/dev/null; then
+PYTHON_BIN=""
+for py_cand in /usr/bin/python3 "$(command -v python3)"; do
+    if [[ -n "${py_cand}" && -x "${py_cand}" ]] && "${py_cand}" -c "import gi; gi.require_version('Gio', '2.0'); from gi.repository import Gio, GLib" 2>/dev/null; then
+        PYTHON_BIN="${py_cand}"
+        break
+    fi
+done
+if [[ -z "${PYTHON_BIN}" ]]; then
     echo "Error: PyGObject (Gio/GLib) is required for session D-Bus support." >&2
     if command -v apt-get >/dev/null 2>&1; then
         echo "Hint: sudo apt install python3-gi gir1.2-glib-2.0" >&2
@@ -49,8 +56,6 @@ if ! python3 -c "import gi; gi.require_version('Gio', '2.0'); from gi.repository
     exit 1
 fi
 
-PYTHON_BIN="$(command -v python3)"
-
 echo "==> Installing daemon, TUI, monitor, doctor, and CLI..."
 mkdir -p "${LIB_DIR}" "${BIN_DIR}" "${APP_DIR}" "${CONFIG_DIR}" "${SYSTEMD_USER_DIR}"
 
@@ -63,9 +68,14 @@ install -m 0644 "${SCRIPT_DIR}/src/freezer_tui.py" "${LIB_DIR}/freezer_tui.py"
 install -m 0755 "${SCRIPT_DIR}/src/freezerctld.py" "${LIB_DIR}/freezerctld.py"
 install -m 0755 "${SCRIPT_DIR}/src/freezerctl" "${BIN_DIR}/freezerctl"
 
-sed "s|^Exec=.*|Exec=${BIN_DIR}/freezerctl pick|" \
-    "${SCRIPT_DIR}/desktop/freezerctl-pick.desktop" \
-    > "${APP_DIR}/freezerctl-pick.desktop"
+"${PYTHON_BIN}" - "${SCRIPT_DIR}/desktop/freezerctl-pick.desktop" "${APP_DIR}/freezerctl-pick.desktop" "${BIN_DIR}/freezerctl" <<'PY'
+import pathlib, re, sys
+src, dst, bin_path = sys.argv[1], sys.argv[2], sys.argv[3]
+quoted = '"' + bin_path.replace('\\', '\\\\').replace('"', '\\"') + '"' if any(c in bin_path for c in ' \t"') else bin_path
+text = pathlib.Path(src).read_text(encoding="utf-8")
+out = re.sub(r"(?m)^Exec=.*$", lambda _m: f"Exec={quoted} pick", text, count=1)
+pathlib.Path(dst).write_text(out, encoding="utf-8")
+PY
 chmod 0644 "${APP_DIR}/freezerctl-pick.desktop"
 
 if [[ ! -f "${CONFIG_DIR}/config.toml" ]]; then
@@ -85,9 +95,14 @@ fi
 kwriteconfig6 --file kwinrc --group Plugins --key "${KWIN_SCRIPT_ID}Enabled" true
 
 echo "==> Installing systemd user service..."
-sed "s|^ExecStart=.*|ExecStart=${PYTHON_BIN} %h/.local/lib/freezerctl/freezerctld.py|" \
-    "${SCRIPT_DIR}/systemd/freezerctl.service" \
-    > "${SYSTEMD_USER_DIR}/freezerctl.service"
+"${PYTHON_BIN}" - "${SCRIPT_DIR}/systemd/freezerctl.service" "${SYSTEMD_USER_DIR}/freezerctl.service" "${PYTHON_BIN}" <<'PY'
+import pathlib, re, sys
+src, dst, py_bin = sys.argv[1], sys.argv[2], sys.argv[3]
+quoted = '"' + py_bin.replace('\\', '\\\\').replace('"', '\\"') + '"' if any(c in py_bin for c in ' \t"') else py_bin
+text = pathlib.Path(src).read_text(encoding="utf-8")
+out = re.sub(r"(?m)^ExecStart=.*$", lambda _m: f"ExecStart={quoted} %h/.local/lib/freezerctl/freezerctld.py", text, count=1)
+pathlib.Path(dst).write_text(out, encoding="utf-8")
+PY
 chmod 0644 "${SYSTEMD_USER_DIR}/freezerctl.service"
 systemctl --user daemon-reload
 systemctl --user enable freezerctl.service

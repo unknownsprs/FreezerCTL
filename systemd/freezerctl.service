@@ -5,7 +5,8 @@ PartOf=graphical-session.target
 After=graphical-session.target plasma-kwin_wayland.service
 
 [Service]
-Type=simple
+Type=dbus
+BusName=org.local.FreezerCTL
 ExecStart=/usr/bin/env python3 %h/.local/lib/freezerctl/freezerctld.py
 ExecStopPost=%h/.local/bin/freezerctl thaw-all
 Restart=on-failure

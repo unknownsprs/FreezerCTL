@@ -32,6 +32,7 @@ from freezer_core import (
     StateStore,
     default_config_path,
     default_state_path,
+    sanitize_terminal_text,
 )
 from freezer_doctor import (
     find_frozen_systemd_app_units,
@@ -99,7 +100,7 @@ def _systemd_freezer_state(unit_name: str) -> str:
         pass
     try:
         proc = subprocess.run(
-            ["systemctl", "--user", "show", unit_name, "-p", "FreezerState", "--value"],
+            ["systemctl", "--user", "show", "-p", "FreezerState", "--value", "--", unit_name],
             capture_output=True,
             text=True,
             timeout=3,
@@ -119,7 +120,7 @@ def _emergency_thaw_unit(unit_name: str) -> bool:
         pass
     try:
         subprocess.run(
-            ["systemctl", "--user", "thaw", unit_name],
+            ["systemctl", "--user", "thaw", "--", unit_name],
             capture_output=True,
             text=True,
             timeout=5,
@@ -270,11 +271,11 @@ def _thaw_all_action(
     # (e.g. if the daemon crashed and the runtime state file was cleared or missing).
     if sweep_systemd:
         for unit_name in find_frozen_systemd_app_units():
-            if unit_name not in thawed:
-                if _emergency_thaw_unit(unit_name):
+            if _emergency_thaw_unit(unit_name):
+                if unit_name not in thawed:
                     thawed.append(unit_name)
-                elif _systemd_freezer_state(unit_name).strip().lower() not in ("not-found", "running"):
-                    failed.add(unit_name)
+            elif _systemd_freezer_state(unit_name).strip().lower() not in ("not-found", "running"):
+                failed.add(unit_name)
 
     if failed:
         store.save(failed)
@@ -324,9 +325,10 @@ def cmd_status(state_file: Path, as_json: bool) -> int:
         state_str = "PAUSED" if status_data.get("paused") else "ACTIVE"
         dry_str = " (DRY-RUN)" if status_data.get("dry_run") else ""
         pwr = status_data.get("power") or {}
-        prof = status_data.get("active_profile") or "default"
+        prof = sanitize_terminal_text(str(status_data.get("active_profile") or "default"))
+        pwr_src = sanitize_terminal_text(str(pwr.get("source", "desktop")))
         print(f"Daemon:       running — {state_str}{dry_str}")
-        print(f"Profile:      {prof} (power={pwr.get('source', 'desktop')}, auto={status_data.get('auto_power_profiles', False)})")
+        print(f"Profile:      {prof} (power={pwr_src}, auto={status_data.get('auto_power_profiles', False)})")
         print(f"Trigger mode: {status_data.get('trigger_mode')}")
         print(f"Debounce:     {status_data.get('debounce_seconds')}s")
         print(
@@ -341,14 +343,16 @@ def cmd_status(state_file: Path, as_json: bool) -> int:
             f"fuse={status_data.get('skip_fuse_mounts', True)}, "
             f"visible={status_data.get('skip_visible_windows')}"
         )
-        extra = status_data.get("extra_allowlist") or []
+        extra = [sanitize_terminal_text(str(x)) for x in (status_data.get("extra_allowlist") or [])]
         if extra:
             print(f"Extra (KWin): {', '.join(extra)}")
         focused = status_data.get("focused") or {}
         if focused.get("pid"):
+            f_cls = sanitize_terminal_text(str(focused.get("resource_class") or ""))
+            f_unit = sanitize_terminal_text(str(focused.get("unit") or ""))
             print(
-                f"Focused:      {focused.get('resource_class')} "
-                f"(pid={focused.get('pid')}, unit={focused.get('unit')}, "
+                f"Focused:      {f_cls} "
+                f"(pid={focused.get('pid')}, unit={f_unit}, "
                 f"fullscreen={focused.get('is_fullscreen')})"
             )
 
@@ -358,19 +362,21 @@ def cmd_status(state_file: Path, as_json: bool) -> int:
         print("  (none)")
     else:
         for entry in frozen_units:
-            print(f"  - {entry['unit']}  [FreezerState={entry['freezer_state']}]")
+            u_s = sanitize_terminal_text(str(entry["unit"]))
+            st_s = sanitize_terminal_text(str(entry["freezer_state"]))
+            print(f"  - {u_s}  [FreezerState={st_s}]")
 
     postponed = status_data.get("postponed_units") or {}
     if postponed:
         print(f"Postponed units ({len(postponed)}):")
         for unit, reason in postponed.items():
-            print(f"  - {unit}  [{reason}]")
+            print(f"  - {sanitize_terminal_text(str(unit))}  [{sanitize_terminal_text(str(reason))}]")
 
     dry_frozen = status_data.get("dry_run_frozen_units") or []
     if dry_frozen:
         print(f"Simulated dry-run frozen units ({len(dry_frozen)}):")
         for unit in dry_frozen:
-            print(f"  - {unit}  [dry-run]")
+            print(f"  - {sanitize_terminal_text(str(unit))}  [dry-run]")
 
     return 0
 
@@ -406,7 +412,7 @@ def cmd_thaw_all(state_file: Path) -> int:
     if thawed:
         print("Thawed units:")
         for unit_name in thawed:
-            print(f"  - {unit_name}")
+            print(f"  - {sanitize_terminal_text(str(unit_name))}")
     if not ok:
         print(f"Error: {msg}", file=sys.stderr)
         return 1

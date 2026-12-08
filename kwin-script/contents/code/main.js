@@ -534,7 +534,7 @@ function windowKey(win) {
     return String(win.pid) + ":" + safeString(win.resourceClass);
 }
 
-function registerWindow(win) {
+function registerWindow(win, skipNotify) {
     if (!isTrackableWindow(win)) {
         return;
     }
@@ -545,13 +545,17 @@ function registerWindow(win) {
         const existing = connectedWindows.get(key);
         if (existing && (existing.pid <= 0 || !existing.resourceClass) && pid > 0 && cls) {
             connectedWindows.set(key, { pid: pid, resourceClass: cls });
-            sendWindowTracked(win);
+            if (!skipNotify) {
+                sendWindowTracked(win);
+            }
         }
         return;
     }
 
     connectedWindows.set(key, { pid: pid, resourceClass: cls });
-    sendWindowTracked(win);
+    if (!skipNotify) {
+        sendWindowTracked(win);
+    }
 
     const onStateChanged = () => {
         if (workspace.activeWindow === win) {
@@ -719,7 +723,7 @@ function resyncAllToDaemon() {
     sendExtraAllowlist();
     const list = workspace.windowList();
     for (let i = 0; i < list.length; i++) {
-        registerWindow(list[i]);
+        registerWindow(list[i], true);
         sendWindowTracked(list[i]);
     }
     sendVisibleWindows(true);
@@ -772,12 +776,11 @@ function checkDaemonSync(resyncOnFirstConnect) {
     }
 }
 
-// Sync KWin UI extra allowlist and register all already-open windows on load.
-sendExtraAllowlist();
+// Register already-open windows locally and let the first successful Ping
+// perform a full resync so startup never drops or duplicates initial D-Bus calls.
 const existingWindows = workspace.windowList();
 for (let i = 0; i < existingWindows.length; i++) {
-    registerWindow(existingWindows[i]);
+    registerWindow(existingWindows[i], true);
 }
-notifyForActiveWindow(workspace.activeWindow);
-checkDaemonSync(false);
+checkDaemonSync(true);
 scheduleDaemonSync(DAEMON_SYNC_DISCONNECTED_MS);

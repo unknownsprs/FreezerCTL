@@ -36,6 +36,7 @@ from freezer_core import (
     is_freezable_app_unit_type,
     load_config,
     query_unix_sockets_netlink,
+    sanitize_terminal_text,
 )
 from freezer_icons import (
     TerminalCapabilities,
@@ -1342,15 +1343,19 @@ def format_doctor_text(
 
     last_cat = ""
     for chk in report.checks:
-        if chk.category != last_cat:
+        safe_cat = sanitize_terminal_text(chk.category)
+        safe_name = sanitize_terminal_text(chk.name)
+        safe_detail = sanitize_terminal_text(chk.detail)
+        safe_hint = sanitize_terminal_text(chk.fix_hint)
+        if safe_cat != last_cat:
             lines.append("")
-            lines.append(f"{c_cat}== {chk.category} =={c_reset}")
-            last_cat = chk.category
+            lines.append(f"{c_cat}== {safe_cat} =={c_reset}")
+            last_cat = safe_cat
         badge = badges.get(chk.status, f"[{chk.status.upper()}]")
-        lines.append(f"  {badge}  {c_bold}{chk.name}{c_reset}: {chk.detail}")
-        if chk.fix_hint and chk.status in ("warn", "fail"):
+        lines.append(f"  {badge}  {c_bold}{safe_name}{c_reset}: {safe_detail}")
+        if safe_hint and chk.status in ("warn", "fail"):
             arrow = "↳" if unicode_ok else "->"
-            lines.append(f"          {c_dim}{arrow} Fix: {chk.fix_hint}{c_reset}")
+            lines.append(f"          {c_dim}{arrow} Fix: {safe_hint}{c_reset}")
 
     lines.append("")
     if report.fail_count > 0:

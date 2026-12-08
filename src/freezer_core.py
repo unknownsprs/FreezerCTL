@@ -137,12 +137,44 @@ def default_state_path() -> Path:
     return Path(runtime_dir) / "freezerctl.state"
 
 
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
+)
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_GLOB_BRACKET_RE = re.compile(r"\[[^\]]*\]")
+
+
+def sanitize_terminal_text(text: str) -> str:
+    """Strip ANSI/OSC escape sequences and replace C0/C1 control chars with spaces."""
+    if not text:
+        return ""
+    cleaned = _ANSI_ESCAPE_RE.sub("", str(text))
+    cleaned = _CONTROL_CHARS_RE.sub(" ", cleaned)
+    return cleaned.strip()
+
+
+def _is_valid_extra_allowlist_pattern(pattern: str) -> bool:
+    if not pattern or len(pattern) > 128:
+        return False
+    # Reject wildcard-only patterns (e.g. '*', '**', '?', '*.*', '[a-z]*') that match everything
+    literal = _GLOB_BRACKET_RE.sub("", pattern)
+    literal = literal.replace("*", "").replace("?", "")
+    return any(ch.isalnum() for ch in literal)
+
+
 def parse_extra_allowlist_csv(raw_csv: str) -> tuple[str, ...]:
     """Parse comma-separated window classes from the KWin Script settings field."""
     if not raw_csv:
         return ()
-    entries = [item.strip().lower() for item in raw_csv.split(",") if item.strip()]
-    return tuple(dict.fromkeys(entries))
+    seen: dict[str, None] = {}
+    for item in raw_csv.split(","):
+        cleaned = item.strip().lower()
+        if not _is_valid_extra_allowlist_pattern(cleaned):
+            continue
+        seen[cleaned] = None
+        if len(seen) >= 256:
+            break
+    return tuple(seen)
 
 
 def load_kwin_extra_allowlist(kwinrc_path: Path | None = None) -> tuple[str, ...]:
@@ -1095,9 +1127,10 @@ def extract_blocking_logind_inhibitors(
         what_parts = {p.strip().lower() for p in str(what).split(":") if p.strip()}
         if not (what_parts & relevant_whats):
             continue
-        clean_who = str(who).strip()
-        clean_why = str(why).strip() or "active task"
-        results.append((int(pid), clean_who, f"logind block ({what}): {clean_why}"))
+        clean_what = sanitize_terminal_text(str(what)) or "block"
+        clean_who = sanitize_terminal_text(str(who))
+        clean_why = sanitize_terminal_text(str(why)) or "active task"
+        results.append((int(pid), clean_who, f"logind block ({clean_what}): {clean_why}"))
     return results
 
 
@@ -1139,8 +1172,9 @@ def extract_powerdevil_inhibitors(
             raw_reason = str(entry[1]).strip() or "active inhibition"
         if not raw_app:
             continue
-        display_app = os.path.basename(raw_app) or raw_app
-        reason = f"desktop inhibitor ({display_app}: {raw_reason})"
+        display_app = sanitize_terminal_text(os.path.basename(raw_app) or raw_app) or "app"
+        safe_reason = sanitize_terminal_text(raw_reason) or "active inhibition"
+        reason = f"desktop inhibitor ({display_app}: {safe_reason})"
         for tok in _inhibitor_app_tokens(raw_app):
             inhibited[tok] = reason
     return inhibited
@@ -1377,7 +1411,7 @@ def _scan_unit_cgroup_fds(
                         except ValueError:
                             pass
                     elif not downloads and is_active_download_path(target):
-                        downloads.append(os.path.basename(target))
+                        downloads.append(sanitize_terminal_text(os.path.basename(target)) or "download")
         except PermissionError:
             fd_unreadable_pids += 1
         except OSError:
@@ -2036,7 +2070,7 @@ class LinuxIpcSocketInspector:
                         and not is_ignored_unix_socket_path(name)
                         and (u_state in (10, 7) or (u_state == 1 and name in listening_unix_paths))
                     ):
-                        short = os.path.basename(name.lstrip("\x00@")) or "unix"
+                        short = sanitize_terminal_text(os.path.basename(name.lstrip("\x00@"))) or "unix"
                         reason = f"local IPC ({short})"
                         break
 
@@ -2093,7 +2127,7 @@ class LinuxIpcSocketInspector:
                     continue
                 _u_state, rqueue, name = u_info
                 if rqueue > 0 and is_launch_singleton_socket_path(name):
-                    short = os.path.basename(name.lstrip("\x00@")) or "SingletonSocket"
+                    short = sanitize_terminal_text(os.path.basename(name.lstrip("\x00@"))) or "SingletonSocket"
                     wakes[unit_name] = f"launch_socket:{short}"
                     break
         return wakes
@@ -2124,7 +2158,7 @@ class LinuxIpcSocketInspector:
             for ino in inodes:
                 u_info = unix_map.get(ino)
                 if u_info is not None and u_info[1] > 0 and is_launch_singleton_socket_path(u_info[2]):
-                    short = os.path.basename(u_info[2].lstrip("\x00@")) or "SingletonSocket"
+                    short = sanitize_terminal_text(os.path.basename(u_info[2].lstrip("\x00@"))) or "SingletonSocket"
                     launch_wakes[unit_name] = f"launch_socket:{short}"
                     break
         if not check_ipc:
@@ -2465,7 +2499,7 @@ class LinuxActivityInspector:
                             except OSError:
                                 continue
                             if is_active_download_path(target):
-                                downloads.append(os.path.basename(target))
+                                downloads.append(sanitize_terminal_text(os.path.basename(target)) or "download")
                                 break
                 except PermissionError:
                     fd_unreadable_pids += 1
@@ -3729,6 +3763,8 @@ class FreezerController:
         if pid <= 0 and not cleaned_id:
             return
         key = cleaned_id or f"pid:{pid}"
+        if key not in self._tracked_window_entries and len(self._tracked_window_entries) >= 1024:
+            self._tracked_window_entries.pop(next(iter(self._tracked_window_entries)), None)
         self._tracked_window_entries[key] = (int(pid), cleaned_cls)
         if pid > 0:
             self.tracked_windows[int(pid)] = cleaned_cls
@@ -4961,6 +4997,8 @@ class FreezerController:
             self._activity_baselines.pop(unit, None)
             self._postpone_streaks.pop(unit, None)
             return True
+        if not (is_freezable_app_unit_type(unit) and unit.lower().startswith("app-")):
+            return False
         if unit in self.state_store.load():
             return self._thaw_unit(unit, reason=reason)
         if self.backend.get_freezer_state(unit).strip().lower() in self._FROZEN_SYSTEMD_STATES:

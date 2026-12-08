@@ -517,7 +517,7 @@ const sandbox = {
   QTimer: FakeQTimer,
   console: { log() {}, warn() {}, error() {} },
   readConfig() { return ""; },
-  callDBus(svc, path, iface, method, ...args) { calls.push({ method, args }); },
+  callDBus(svc, path, iface, method, ...args) { const cb = typeof args[args.length - 1] === "function" ? args.pop() : null; calls.push({ method, args }); if (method === "Ping" && cb) cb("daemon-1"); },
 };
 vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), sandbox);
 
@@ -997,6 +997,206 @@ class TestTask3CoreCorrectnessAndPerf(unittest.TestCase):
         pairs = be.list_app_units_with_paths(raise_on_error=True)
         self.assertEqual(pairs, [("app-firefox-1.scope", "/org/freedesktop/systemd1/unit/app_2dfirefox")])
         self.assertEqual(be.get_freezer_state_by_path("/org/freedesktop/systemd1/unit/app_2dfirefox"), "frozen")
+
+
+class TestTask4SecurityAndLifecycle(unittest.TestCase):
+    def test_f5_dbus_sender_auth_allowlist_caps_payload_limits_and_thaw_validation(self) -> None:
+        import freezerctld
+
+        # (a) parse_extra_allowlist_csv rejects wildcard-only entries, caps entry len <= 128 & count <= 256
+        csv_bad = "*, **, ?, *.*, [a-z]*, firefox, " + ("a" * 130) + ", " + ",".join(f"app{i}" for i in range(300))
+        parsed = fc.parse_extra_allowlist_csv(csv_bad)
+        self.assertNotIn("*", parsed)
+        self.assertNotIn("**", parsed)
+        self.assertNotIn("?", parsed)
+        self.assertNotIn("*.*", parsed)
+        self.assertNotIn("[a-z]*", parsed)
+        self.assertIn("firefox", parsed)
+        self.assertTrue(all(len(x) <= 128 for x in parsed))
+        self.assertLessEqual(len(parsed), 256)
+
+        # (b) on_window_tracked caps _tracked_window_entries at 1024
+        with tempfile.TemporaryDirectory() as td:
+            be = FakeSystemdBackend()
+            ctrl = fc.FreezerController(
+                config=fc.Config(allowlist=("firefox",)),
+                backend=be,
+                scheduler=FakeScheduler(),
+                state_store=fc.StateStore(Path(td) / "state.json"),
+                audio_inspector=_FakeAudioTTL(60.0, lambda: 1.0),
+            )
+            for i in range(1200):
+                ctrl.on_window_tracked(i + 1, "firefox", window_id=f"win-{i}")
+            self.assertLessEqual(len(ctrl._tracked_window_entries), 1024)
+
+            # (c) thaw_unit_by_name rejects non-app system units
+            be.frozen.add("plasma-kwin_wayland.service")
+            self.assertFalse(ctrl.thaw_unit_by_name("plasma-kwin_wayland.service"))
+            self.assertIn("plasma-kwin_wayland.service", be.frozen)
+
+            # (d) Daemon enforces KWin bus owner on KWin-only methods + rejects oversized payloads
+            daemon = object.__new__(freezerctld.FreezerCTLDaemon)
+            daemon.controller = ctrl
+            daemon._enforce_kwin_sender = True
+            daemon._kwin_bus_owner = ":1.10"
+            daemon._instance_id = "inst-1"
+
+            class _FakeVar:
+                def __init__(self, val):
+                    self._v = val
+
+                def unpack(self):
+                    return self._v
+
+            class _FakeInv:
+                def __init__(self):
+                    self.errors = []
+                    self.returned = None
+
+                def return_value(self, v):
+                    self.returned = v
+
+                def return_dbus_error(self, name, msg):
+                    self.errors.append((name, msg))
+
+            inv_denied = _FakeInv()
+            daemon._on_method_call(
+                None, ":1.999", "", "", "OnFocusChanged", _FakeVar((101, "firefox", True)), inv_denied
+            )
+            self.assertTrue(inv_denied.errors)
+            self.assertIn("AccessDenied", inv_denied.errors[0][0])
+
+            # Oversized JSON payload from authorized KWin sender is rejected
+            inv_big = _FakeInv()
+            big_json = "[" + ",".join("1" for _ in range(600)) + "]"
+            daemon._on_method_call(
+                None, ":1.10", "", "", "OnVisibleWindowsChanged", _FakeVar((big_json,)), inv_big
+            )
+            self.assertTrue(inv_big.errors)
+
+    def test_f7_cli_thaw_all_sweeps_even_if_daemon_claimed_thawed(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        cli_path = Path(__file__).resolve().parents[1] / "src" / "freezerctl"
+        loader = importlib.machinery.SourceFileLoader("freezerctl_cli_f7", str(cli_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cli = importlib.util.module_from_spec(spec)
+        loader.exec_module(cli)
+
+        u = "app-discord-101.scope"
+        fake_res = mock.Mock()
+        fake_res.unpack.return_value = ([u],)
+        emergency_calls: list[str] = []
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(cli, "_call_daemon", return_value=fake_res),
+            mock.patch.object(cli, "find_frozen_systemd_app_units", return_value=[u]),
+            mock.patch.object(cli, "_emergency_thaw_unit", side_effect=lambda x: emergency_calls.append(x) or True),
+        ):
+            ok, _msg, thawed = cli._thaw_all_action(Path(td) / "state.json", sweep_systemd=True)
+        self.assertTrue(ok)
+        self.assertEqual(emergency_calls, [u])
+        self.assertEqual(thawed, [u])
+
+    def test_f20_sanitize_terminal_text_strips_ansi_osc_and_control_chars(self) -> None:
+        from freezer_doctor import DoctorCheck, DoctorReport, format_doctor_text
+
+        dirty = "foo\x1b[31mRED\x1b[0m\x1b]0;pwned\x07\r\nbar\x7f"
+        clean = fc.sanitize_terminal_text(dirty)
+        self.assertNotIn("\x1b", clean)
+        self.assertNotIn("\x07", clean)
+        self.assertNotIn("\r", clean)
+        self.assertNotIn("\n", clean)
+        self.assertIn("fooRED", clean)
+        self.assertIn("bar", clean)
+
+        # Logind inhibitor & doctor text output are sanitized
+        inh = fc.extract_blocking_logind_inhibitors(
+            [("idle", "app\x1b[2J", "copying\x1b]52;c;xx\x07file", "block", os.getuid(), 123)],
+            target_uid=os.getuid(),
+        )
+        self.assertEqual(len(inh), 1)
+        self.assertNotIn("\x1b", inh[0][1])
+        self.assertNotIn("\x1b", inh[0][2])
+
+        report = DoctorReport(
+            checks=[DoctorCheck(category="Test", name="Chk", status="warn", detail=dirty, fix_hint=dirty)]
+        )
+        txt = format_doctor_text(report, use_color=False, unicode_ok=False)
+        self.assertNotIn("\x1b", txt)
+        self.assertNotIn("\x07", txt)
+
+    def test_f21_cli_systemctl_passes_end_of_options_separator(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        cli_path = Path(__file__).resolve().parents[1] / "src" / "freezerctl"
+        loader = importlib.machinery.SourceFileLoader("freezerctl_cli_f21", str(cli_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cli = importlib.util.module_from_spec(spec)
+        loader.exec_module(cli)
+
+        cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            cmds.append(list(cmd))
+            proc = mock.Mock()
+            proc.stdout = "frozen\n"
+            return proc
+
+        with (
+            mock.patch.object(cli, "GioSystemdBackend", side_effect=RuntimeError("no dbus")),
+            mock.patch("subprocess.run", side_effect=fake_run),
+        ):
+            cli._systemd_freezer_state("--evil.scope")
+            cli._emergency_thaw_unit("--evil.scope")
+
+        self.assertEqual(len(cmds), 2)
+        for cmd in cmds:
+            self.assertIn("--", cmd)
+            self.assertEqual(cmd.index("--") + 1, cmd.index("--evil.scope"))
+
+    def test_f22_systemd_dbus_type_and_main_js_initial_ping_resync(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        svc = (root / "systemd" / "freezerctl.service").read_text(encoding="utf-8")
+        self.assertIn("Type=dbus", svc)
+        self.assertIn("BusName=org.local.FreezerCTL", svc)
+
+        js = (root / "kwin-script" / "contents" / "code" / "main.js").read_text(encoding="utf-8")
+        self.assertIn("checkDaemonSync(true);", js)
+
+    def test_f23_daemon_exits_nonzero_on_name_lost(self) -> None:
+        import freezerctld
+
+        daemon = object.__new__(freezerctld.FreezerCTLDaemon)
+        daemon._exit_code = 0
+        daemon._shutting_down = False
+        daemon._owns_bus_name = False
+        daemon._reg_id = None
+        daemon._owner_id = None
+        daemon.loop = mock.Mock()
+        daemon.bus = mock.Mock()
+        daemon._register_dbus_object = mock.Mock()
+        daemon._failsafe_cleanup = mock.Mock()
+
+        def trigger_name_lost():
+            daemon._on_name_lost(mock.Mock(), freezerctld.DBUS_NAME)
+
+        daemon.loop.run.side_effect = trigger_name_lost
+        with (
+            mock.patch.object(freezerctld.Gio, "bus_own_name_on_connection", return_value=1),
+            mock.patch.object(freezerctld, "_UNIX_SIGNAL_ADD"),
+        ):
+            rc = daemon.run()
+        self.assertEqual(rc, 1)
+
+    def test_f28_install_sh_prefers_system_python_and_avoids_unsafe_sed(self) -> None:
+        install_sh = (Path(__file__).resolve().parents[1] / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("/usr/bin/python3", install_sh)
+        self.assertNotIn('sed "s|^Exec=.*', install_sh)
+        self.assertNotIn('sed "s|^ExecStart=.*', install_sh)
 
 if __name__ == "__main__":
     unittest.main()

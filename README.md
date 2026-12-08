@@ -40,7 +40,7 @@ FreezerCTL is **strictly opt-in** (`allowlist = []` and `dry_run = true` by defa
 
 - **KDE Plasma 6** (KWin 6, `kpackagetool6`, `kwriteconfig6`, and one of `qdbus6`, `qdbus-qt6`, `qdbus`, or `gdbus`)
 - **systemd user session** with **cgroup v2** (`FreezerState` support)
-- **Python 3.11+** with **PyGObject** (`python3-gi` on Debian/Ubuntu, `python3-gobject` on Fedora/openSUSE, `python-gobject` on Arch)
+- **Python 3.11+** with **PyGObject** (`python3-gi` + `gir1.2-glib-2.0` on Debian/Ubuntu, `python3-gobject` on Fedora/openSUSE, `python-gobject` on Arch)
 - **Optional (recommended):**
   - `pipewire` (`pw-dump`) or `pulseaudio-utils` (`pactl`) for the audio guard
   - `kdialog` for the graphical app picker (`freezerctl pick --tui` works without it)
@@ -126,7 +126,7 @@ The active config lives at `~/.config/freezerctl/config.toml`.
   freezerctl doctor
   journalctl --user -u freezerctl -f
   ```
-- **Reload the KWin 6 script manually** *(use `qdbus6`, `qdbus-qt6`, or `gdbus` depending on your distro)*:
+- **Reload the KWin 6 script manually** *(use `qdbus6`, `qdbus-qt6`, or `qdbus` depending on your distro)*:
   ```bash
   qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript freezerctl
   qdbus6 org.kde.KWin /KWin reconfigure
@@ -160,12 +160,17 @@ Pass `--purge-config` to also delete `~/.config/freezerctl`:
 `uninstall.sh` automatically runs `freezerctl thaw-all` before stopping the service and removing files.
 
 ---
+
+## Screenshots
+
 <p align="center">
-  <img width="49%" alt="Screenshot 2" src="https://github.com/user-attachments/assets/2eb5143b-31d3-46b3-b50b-73d4f36caa61" />
-  <img width="49%" alt="Screenshot 3" src="https://github.com/user-attachments/assets/7899ccd5-de6a-4e99-8f5a-cf0ec2c069fd" />
-  <img width="49%" alt="Screenshot 1" src="https://github.com/user-attachments/assets/8d1eab14-1f81-4fed-9ad2-42c9a864adab" />
+  <img width="49%" alt="Screenshot 1" src="https://github.com/user-attachments/assets/2eb5143b-31d3-46b3-b50b-73d4f36caa61" />
+  <img width="49%" alt="Screenshot 2" src="https://github.com/user-attachments/assets/7899ccd5-de6a-4e99-8f5a-cf0ec2c069fd" />
+  <img width="49%" alt="Screenshot 3" src="https://github.com/user-attachments/assets/8d1eab14-1f81-4fed-9ad2-42c9a864adab" />
   <img width="49%" alt="Screenshot 4" src="https://github.com/user-attachments/assets/e92befb9-1a76-4a07-b1da-c7a2daf1f005" />
 </p>
+
+---
 
 ## License
 

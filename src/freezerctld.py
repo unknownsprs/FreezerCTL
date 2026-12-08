@@ -198,6 +198,7 @@ class FreezerCTLDaemon:
             tray_inspector=self.tray,
             ipc_inspector=self.ipc_sockets,
             fuse_inspector=self.fuse_mounts,
+            on_state_change=self._sync_periodic_timers,
         )
         self._reg_id: int | None = None
         self._owner_id: int | None = None
@@ -296,11 +297,38 @@ class FreezerCTLDaemon:
             except Exception as exc:
                 LOGGER.debug("Could not subscribe to %s: %s", sig_name, exc)
 
+    def _sync_periodic_timers(self) -> None:
+        """Arm/disarm periodic GLib timers so idle sessions have zero polling wakeups."""
+        if not getattr(self, "_owns_bus_name", False):
+            return
+        want_monitor = bool(self.controller.effective_config.monitor_stats)
+        if want_monitor and self._monitor_timer_id is None:
+            self._monitor_timer_id = int(GLib.timeout_add_seconds(2, self._on_monitor_tick))
+        elif not want_monitor and self._monitor_timer_id is not None:
+            try:
+                GLib.source_remove(self._monitor_timer_id)
+            except Exception:
+                pass
+            self._monitor_timer_id = None
+
+        want_ipc = (not self.controller.paused) and bool(self.controller.frozen_units)
+        if want_ipc and self._ipc_poll_timer_id is None:
+            self._ipc_poll_timer_id = int(GLib.timeout_add(300, self._on_ipc_poll_tick))
+        elif not want_ipc and self._ipc_poll_timer_id is not None:
+            try:
+                GLib.source_remove(self._ipc_poll_timer_id)
+            except Exception:
+                pass
+            self._ipc_poll_timer_id = None
+
     def _on_ipc_poll_tick(self) -> bool:
         try:
             self.controller.poll_frozen_ipc()
         except Exception:
             LOGGER.debug("IPC socket wake poll error", exc_info=True)
+        if self.controller.paused or not self.controller.frozen_units:
+            self._ipc_poll_timer_id = None
+            return False
         return True
 
     _DBUS_LAUNCH_IFACES: frozenset[str] = frozenset(
@@ -1009,8 +1037,7 @@ class FreezerCTLDaemon:
                         trig()
                     except Exception:
                         pass
-            self._monitor_timer_id = int(GLib.timeout_add_seconds(2, self._on_monitor_tick))
-            self._ipc_poll_timer_id = int(GLib.timeout_add(300, self._on_ipc_poll_tick))
+            self._sync_periodic_timers()
 
         eff = self.controller.effective_config
         LOGGER.info(

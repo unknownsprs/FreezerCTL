@@ -1488,6 +1488,9 @@ def is_ignored_unix_socket_path(name: str) -> bool:
     return any(tok in cleaned for tok in _IGNORED_UNIX_SOCKET_TOKENS)
 
 
+_NETLINK_SOCK_LOCAL = threading.local()
+
+
 def query_unix_sockets_netlink() -> dict[int, tuple[int, int, str]]:
     """Query AF_UNIX socket states, Recv-Q lengths, and bound paths via NETLINK_SOCK_DIAG.
 
@@ -1503,11 +1506,13 @@ def query_unix_sockets_netlink() -> dict[int, tuple[int, int, str]]:
     UDIAG_SHOW_RQLEN = 0x10
 
     results: dict[int, tuple[int, int, str]] = {}
-    sock: socket.socket | None = None
+    sock: socket.socket | None = getattr(_NETLINK_SOCK_LOCAL, "sock", None)
     netlink_failed = False
     try:
-        sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG)
-        sock.settimeout(0.5)
+        if sock is None:
+            sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG)
+            sock.settimeout(0.5)
+            _NETLINK_SOCK_LOCAL.sock = sock
         req = struct.pack(
             "=BBHIII2I",
             socket.AF_UNIX,
@@ -1571,7 +1576,8 @@ def query_unix_sockets_netlink() -> dict[int, tuple[int, int, str]]:
         netlink_failed = True
         LOGGER.debug("NETLINK_SOCK_DIAG AF_UNIX query failed: %s", exc)
     finally:
-        if sock is not None:
+        if netlink_failed and sock is not None:
+            _NETLINK_SOCK_LOCAL.sock = None
             try:
                 sock.close()
             except OSError:
@@ -1845,10 +1851,12 @@ class LinuxIpcSocketInspector:
         self.cgroup_root = cgroup_root
         self.proc_root = proc_root
         self._inode_cache: dict[str, tuple[float, set[int]]] = {}
+        self._unit_has_inet: dict[str, bool] = {}
         self._inode_cache_ttl: float = max(0.0, float(inode_cache_ttl))
 
     def invalidate_unit(self, unit_name: str) -> None:
         self._inode_cache.pop(unit_name, None)
+        self._unit_has_inet.pop(unit_name, None)
 
     def _collect_unit_pids(self, unit_name: str) -> set[int]:
         cg_rel = self.backend.get_control_group(unit_name)
@@ -1871,14 +1879,15 @@ class LinuxIpcSocketInspector:
             pass
         return pids
 
-    def _collect_unit_socket_inodes(self, unit_name: str) -> set[int]:
+    def _collect_unit_socket_inodes(self, unit_name: str, *, frozen: bool = False) -> set[int]:
         now = time.monotonic()
-        if self._inode_cache_ttl > 0.0:
+        if frozen or self._inode_cache_ttl > 0.0:
             cached = self._inode_cache.get(unit_name)
-            if cached is not None and (now - cached[0]) < self._inode_cache_ttl:
+            if cached is not None and (frozen or (now - cached[0]) < self._inode_cache_ttl):
                 return cached[1]
+        pids = self._collect_unit_pids(unit_name)
         inodes: set[int] = set()
-        for pid in self._collect_unit_pids(unit_name):
+        for pid in pids:
             fd_dir = self.proc_root / str(pid) / "fd"
             try:
                 with os.scandir(fd_dir) as entries:
@@ -1898,7 +1907,7 @@ class LinuxIpcSocketInspector:
                                 continue
             except OSError:
                 continue
-        if self._inode_cache_ttl > 0.0 and inodes:
+        if (frozen and pids) or (self._inode_cache_ttl > 0.0 and inodes):
             self._inode_cache[unit_name] = (now, inodes)
         return inodes
 
@@ -2042,11 +2051,15 @@ class LinuxIpcSocketInspector:
         for stale in list(self._inode_cache):
             if stale not in units:
                 self._inode_cache.pop(stale, None)
+                self._unit_has_inet.pop(stale, None)
+        for stale in list(self._unit_has_inet):
+            if stale not in units:
+                self._unit_has_inet.pop(stale, None)
         if not units:
             return {}, {}
         unit_inodes: dict[str, set[int]] = {}
         for unit_name in units:
-            inodes = self._collect_unit_socket_inodes(unit_name)
+            inodes = self._collect_unit_socket_inodes(unit_name, frozen=True)
             if inodes:
                 unit_inodes[unit_name] = inodes
         if not unit_inodes:
@@ -2065,7 +2078,14 @@ class LinuxIpcSocketInspector:
         remaining = {u: inos for u, inos in unit_inodes.items() if u not in launch_wakes}
         if not remaining:
             return launch_wakes, {}
-        tcp_map, udp_map = read_proc_net_sockets()
+        need_proc_net = any(self._unit_has_inet.get(u, True) for u in remaining)
+        if need_proc_net:
+            tcp_map, udp_map = read_proc_net_sockets()
+            for u, inos in remaining.items():
+                if u not in self._unit_has_inet:
+                    self._unit_has_inet[u] = any(ino in tcp_map or ino in udp_map for ino in inos)
+        else:
+            tcp_map, udp_map = {}, {}
         ipc_wakes = self._match_pending_ipc(remaining, unix_map, tcp_map, udp_map)
         return launch_wakes, ipc_wakes
 
@@ -3191,6 +3211,7 @@ class FreezerController:
         tray_inspector: TrayInspector | None = None,
         ipc_inspector: IpcSocketInspector | None = None,
         fuse_inspector: FuseMountInspector | None = None,
+        on_state_change: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self.backend = backend
@@ -3241,6 +3262,14 @@ class FreezerController:
         self._ipc_cooldown_until: dict[str, float] = {}
         self._postpone_streaks: dict[str, int] = {}
         self._wake_history: dict[str, list[float]] = {}
+        self._on_state_change: Callable[[], None] | None = on_state_change
+
+    def _notify_state_change(self) -> None:
+        if self._on_state_change is not None:
+            try:
+                self._on_state_change()
+            except Exception:
+                LOGGER.debug("on_state_change callback failed", exc_info=True)
 
     @property
     def effective_config(self) -> Config:
@@ -3322,6 +3351,7 @@ class FreezerController:
                 self._thaw_unit(unit_name, reason="profile_guard_change")
         if not self.paused and self._has_focus_event:
             self._reconcile_background_units()
+        self._notify_state_change()
         return True
 
     def _prune_stale_unit_state(
@@ -3435,6 +3465,7 @@ class FreezerController:
         )
         if not self.paused and self._has_focus_event:
             self._reconcile_background_units()
+        self._notify_state_change()
 
     def is_unit_eligible(self, unit_name: str | None, resource_class: str = "") -> bool:
         """Strictly verify a unit is safe and explicitly allowlisted to freeze."""
@@ -3833,6 +3864,8 @@ class FreezerController:
             pids = self.tray_inspector.get_tray_pids() if avail else set()
         if not avail:
             return set(), False
+        if not pids:
+            return set(), True
         units: set[str] = set()
         pool = (
             set(self.backend.list_running_scopes())
@@ -3871,6 +3904,8 @@ class FreezerController:
     def _resolve_units_for_pids_and_classes(
         self, pids: set[int], classes: set[str]
     ) -> set[str]:
+        if not pids and not classes:
+            return set()
         units: set[str] = set()
         pool = (
             set(self.backend.list_running_scopes())
@@ -3891,6 +3926,8 @@ class FreezerController:
     def on_visible_windows_changed(self, items: Any) -> None:
         """Update set of currently visible on-screen window PIDs/classes (for side-by-side guard)."""
         pids, classes = self._parse_window_items(items)
+        if pids == self.visible_pids and classes == self.visible_window_classes:
+            return
         self.visible_pids = pids
         self.visible_window_classes = classes
         if self.paused or not self.effective_config.skip_visible_windows:
@@ -3911,11 +3948,18 @@ class FreezerController:
     ) -> None:
         """Update multi-monitor top fullscreen/maximized windows and active fullscreen classes."""
         pids, classes = self._parse_window_items(other_monitor_full)
-        self.other_monitor_fullscreen_pids = pids
-        self.other_monitor_fullscreen_classes = classes
-        self.visible_fullscreen_classes = {
+        norm_fs = {
             str(c).strip().lower() for c in fullscreen_classes if str(c).strip()
         }
+        if (
+            pids == self.other_monitor_fullscreen_pids
+            and classes == self.other_monitor_fullscreen_classes
+            and norm_fs == self.visible_fullscreen_classes
+        ):
+            return
+        self.other_monitor_fullscreen_pids = pids
+        self.other_monitor_fullscreen_classes = classes
+        self.visible_fullscreen_classes = norm_fs
         self._postpone_streaks.clear()
         if self.paused:
             return
@@ -4188,6 +4232,8 @@ class FreezerController:
         if not self.effective_config.skip_if_inhibited:
             return {}, {}
         snap = self.inhibitor_inspector.get_inhibitors()
+        if not snap.blocking_pids:
+            return {}, snap.inhibited_apps
         inhibited_units: dict[str, str] = {}
         pool = (
             set(self.backend.list_running_scopes())
@@ -4536,6 +4582,7 @@ class FreezerController:
             inv_fn(unit_name)
         if eff.monitor_stats:
             self.resource_monitor.note_frozen(unit_name, resource_class=resource_class)
+        self._notify_state_change()
         LOGGER.info("Froze %s (class=%s, reason=%s)", unit_name, resource_class, reason)
         return "frozen"
 
@@ -4575,6 +4622,7 @@ class FreezerController:
             inv_fn(unit_name)
         self.state_store.save(self.frozen_units)
         self.resource_monitor.note_thawed(unit_name)
+        self._notify_state_change()
         return True
 
     def _resolve_unit_class(self, unit_name: str) -> str:
@@ -4781,6 +4829,7 @@ class FreezerController:
 
     def toggle_paused(self) -> bool:
         self.paused = not self.paused
+        self._notify_state_change()
         if self.paused:
             LOGGER.info("Automatic freezing PAUSED; thawing all tracked units")
             self.thaw_all("paused")

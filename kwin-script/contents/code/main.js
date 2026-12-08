@@ -69,6 +69,7 @@ function isTrackableWindow(win) {
         return false;
     }
     if (
+        win.deleted ||
         win.desktopWindow ||
         win.dock ||
         win.popupWindow ||
@@ -296,7 +297,7 @@ function sortWindowItems(itemsMap) {
     });
 }
 
-function sendVisibleWindows(force) {
+function sendVisibleWindows(force, excludedWin) {
     const activeWin = workspace.activeWindow;
     if (activeWin && isTrackableWindow(activeWin)) {
         lastTrackableActiveOut = outputKey(activeWin);
@@ -320,6 +321,9 @@ function sendVisibleWindows(force) {
     const byOutput = new Map();
     for (let i = 0; i < ordered.length; i++) {
         const w = ordered[i];
+        if (excludedWin && w === excludedWin) {
+            continue;
+        }
         if (!isCandidateVisibleOnDesktop(w)) {
             continue;
         }
@@ -344,6 +348,7 @@ function sendVisibleWindows(force) {
             const fg = w.frameGeometry;
             const occluded = coveredByFullscreen || isRectOccludedBy(fg, coverRects);
 
+            const isFs = isWindowFullscreen(w);
             if (!occluded) {
                 const pid = typeof w.pid === "number" && w.pid > 0 ? Math.trunc(w.pid) : 0;
                 const cls = safeString(w.resourceClass);
@@ -351,16 +356,16 @@ function sendVisibleWindows(force) {
                     const entryKey = String(pid) + ":" + cls;
                     visibleItemsMap.set(entryKey, { pid: pid, class: cls });
                     // Protect a fullscreen/maximized top window on a DIFFERENT monitor from activeWin.
-                    if (activeOut !== null && outKey !== activeOut && isWindowMaximizedOrFull(w)) {
+                    if (activeOut !== null && outKey !== activeOut && (isFs || isWindowMaximizedOrFull(w))) {
                         otherMonitorFullMap.set(entryKey, { pid: pid, class: cls });
                     }
                 }
-                if (isWindowFullscreen(w) && cls.length > 0) {
+                if (isFs && cls.length > 0) {
                     visibleFullscreenClassSet.add(cls);
                 }
             }
 
-            if (isWindowFullscreen(w)) {
+            if (isFs) {
                 coveredByFullscreen = true;
             }
             if (fg && fg.width > 0 && fg.height > 0) {
@@ -508,9 +513,9 @@ function sendWindowWake(win, reason) {
     );
 }
 
-function notifyForActiveWindow(win) {
+function notifyForActiveWindow(win, excludedWin) {
     if (!win || !isTrackableWindow(win)) {
-        sendVisibleWindows(true);
+        sendVisibleWindows(false, excludedWin);
         sendFocusChanged(0, "", false);
         return;
     }
@@ -518,7 +523,7 @@ function notifyForActiveWindow(win) {
     const resourceClass = safeString(win.resourceClass);
     const isFs = isWindowFullscreen(win);
     sendWindowTracked(win);
-    sendVisibleWindows(true);
+    sendVisibleWindows(false, excludedWin);
     sendFocusChanged(pid, resourceClass, isFs);
 }
 
@@ -655,9 +660,9 @@ function unregisterWindow(win) {
     }
 
     if (!workspace.activeWindow || workspace.activeWindow === win) {
-        notifyForActiveWindow(workspace.activeWindow === win ? null : workspace.activeWindow);
+        notifyForActiveWindow(workspace.activeWindow === win ? null : workspace.activeWindow, win);
     } else {
-        sendVisibleWindows(false);
+        sendVisibleWindows(false, win);
     }
 }
 
@@ -678,8 +683,21 @@ if (workspace.currentDesktopChanged) {
 if (workspace.currentActivityChanged) {
     workspace.currentActivityChanged.connect(() => sendVisibleWindows(false));
 }
+let stackingDebounceTimer = null;
+const STACKING_THROTTLE_MS = 50;
 if (workspace.stackingOrderChanged) {
-    workspace.stackingOrderChanged.connect(() => sendVisibleWindows(false));
+    workspace.stackingOrderChanged.connect(() => {
+        if (typeof QTimer === "undefined") {
+            sendVisibleWindows(false);
+            return;
+        }
+        if (!stackingDebounceTimer) {
+            stackingDebounceTimer = new QTimer();
+            stackingDebounceTimer.singleShot = true;
+            stackingDebounceTimer.timeout.connect(() => sendVisibleWindows(false));
+        }
+        stackingDebounceTimer.start(STACKING_THROTTLE_MS);
+    });
 }
 
 if (typeof options !== "undefined" && options.configChanged) {
@@ -704,6 +722,7 @@ function resyncAllToDaemon() {
         registerWindow(list[i]);
         sendWindowTracked(list[i]);
     }
+    sendVisibleWindows(true);
     notifyForActiveWindow(workspace.activeWindow);
 }
 

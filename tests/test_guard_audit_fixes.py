@@ -1215,7 +1215,6 @@ class TestPhase2KWinScriptFixes(unittest.TestCase):
             vm.runInContext(code, sandbox);
 
             // Now user clicks Plasma panel -> activeWindow becomes non-trackable dock
-            dbusCalls.length = 0;
             workspace.activeWindow = panel;
             workspace.windowActivated.emit(panel);
             const monCalls = dbusCalls.filter(c => c.method === 'OnMonitorStateChanged');

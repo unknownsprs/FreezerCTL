@@ -160,6 +160,12 @@ Pass `--purge-config` to also delete `~/.config/freezerctl`:
 `uninstall.sh` automatically runs `freezerctl thaw-all` before stopping the service and removing files.
 
 ---
+<p align="center">
+  <img width="49%" alt="Screenshot 2" src="https://github.com/user-attachments/assets/2eb5143b-31d3-46b3-b50b-73d4f36caa61" />
+  <img width="49%" alt="Screenshot 3" src="https://github.com/user-attachments/assets/7899ccd5-de6a-4e99-8f5a-cf0ec2c069fd" />
+  <img width="49%" alt="Screenshot 1" src="https://github.com/user-attachments/assets/8d1eab14-1f81-4fed-9ad2-42c9a864adab" />
+  <img width="49%" alt="Screenshot 4" src="https://github.com/user-attachments/assets/e92befb9-1a76-4a07-b1da-c7a2daf1f005" />
+</p>
 
 ## License
 

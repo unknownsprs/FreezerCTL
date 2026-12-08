@@ -1,7 +1,3 @@
-<img width="911" height="550" alt="image" src="https://github.com/user-attachments/assets/8d1eab14-1f81-4fed-9ad2-42c9a864adab" />
-<img width="910" height="552" alt="image" src="https://github.com/user-attachments/assets/2eb5143b-31d3-46b3-b50b-73d4f36caa61" />
-<img width="912" height="557" alt="image" src="https://github.com/user-attachments/assets/7899ccd5-de6a-4e99-8f5a-cf0ec2c069fd" />
-<img width="907" height="554" alt="image" src="https://github.com/user-attachments/assets/e92befb9-1a76-4a07-b1da-c7a2daf1f005" />
 # FreezerCTL
 
 Automatic background app freezer for **KDE Plasma 6** using Linux **cgroup v2** (`systemd --user` `FreezeUnit` / `ThawUnit`).

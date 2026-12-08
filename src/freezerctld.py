@@ -460,9 +460,6 @@ class FreezerCTLDaemon:
             elif signal_name == "JobNew" and len(unpacked) >= 3:
                 job_path = str(unpacked[1])
                 unit_name = str(unpacked[2])
-                job_type = self._get_systemd_job_type(job_path)
-                if job_type is not None and job_type not in ("start", "restart", "reload-or-start"):
-                    return
             else:
                 return
             low = unit_name.strip().lower()
@@ -470,6 +467,10 @@ class FreezerCTLDaemon:
                 return
             if low.startswith(self._IGNORED_LAUNCH_UNIT_PREFIXES):
                 return
+            if signal_name == "JobNew":
+                job_type = self._get_systemd_job_type(job_path)
+                if job_type is not None and job_type not in ("start", "restart", "reload-or-start"):
+                    return
             self.controller.on_app_launch_detected(unit_name)
         except Exception:
             LOGGER.debug("Error handling systemd %s signal", signal_name, exc_info=True)
@@ -665,18 +666,32 @@ class FreezerCTLDaemon:
             )
             if not has_targets:
                 return
-            pid_res = self.bus.call_sync(
-                "org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus",
-                "GetConnectionUnixProcessID",
-                GLib.Variant("(s)", (dest,)),
-                None,
-                Gio.DBusCallFlags.NONE,
-                500,
-                None,
-            )
-            pid = int(pid_res.unpack()[0])
+            pid = 0
+            pid_cache = getattr(self, "_dbus_pid_cache", None)
+            if pid_cache is None:
+                pid_cache = {}
+                self._dbus_pid_cache = pid_cache
+            if dest.startswith(":"):
+                with self._wake_lock:
+                    pid = pid_cache.get(dest, 0)
+            if pid <= 0:
+                pid_res = self.bus.call_sync(
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetConnectionUnixProcessID",
+                    GLib.Variant("(s)", (dest,)),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    500,
+                    None,
+                )
+                pid = int(pid_res.unpack()[0])
+                if pid > 0 and dest.startswith(":"):
+                    with self._wake_lock:
+                        if len(pid_cache) >= 256:
+                            pid_cache.clear()
+                        pid_cache[dest] = pid
             if pid <= 0:
                 return
             unit = self.backend.get_unit_by_pid(pid)
@@ -726,6 +741,12 @@ class FreezerCTLDaemon:
             ):
                 return message
         if incoming and message.get_message_type() == Gio.DBusMessageType.METHOD_CALL:
+            ctrl = getattr(self, "controller", None)
+            if ctrl is not None and (
+                ctrl.paused
+                or not (ctrl.frozen_units or ctrl.dry_run_frozen_units or ctrl._pending_timers)
+            ):
+                return None
             dest = message.get_destination() or ""
             iface = message.get_interface() or ""
             member = message.get_member() or ""

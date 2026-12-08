@@ -17,6 +17,7 @@ import dataclasses
 import fnmatch
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -403,11 +404,21 @@ class ProfileConfig:
             if self.debounce_seconds < 0:
                 raise ValueError(f"profile[{self.name!r}].debounce_seconds must be >= 0")
         if self.busy_cpu_percent is not None:
-            if isinstance(self.busy_cpu_percent, bool) or self.busy_cpu_percent <= 0:
-                raise ValueError(f"profile[{self.name!r}].busy_cpu_percent must be > 0")
+            if (
+                not isinstance(self.busy_cpu_percent, (int, float))
+                or isinstance(self.busy_cpu_percent, bool)
+                or not math.isfinite(self.busy_cpu_percent)
+                or self.busy_cpu_percent <= 0
+            ):
+                raise ValueError(f"profile[{self.name!r}].busy_cpu_percent must be a finite number > 0")
         if self.busy_io_write_kbps is not None:
-            if isinstance(self.busy_io_write_kbps, bool) or self.busy_io_write_kbps <= 0:
-                raise ValueError(f"profile[{self.name!r}].busy_io_write_kbps must be > 0")
+            if (
+                not isinstance(self.busy_io_write_kbps, (int, float))
+                or isinstance(self.busy_io_write_kbps, bool)
+                or not math.isfinite(self.busy_io_write_kbps)
+                or self.busy_io_write_kbps <= 0
+            ):
+                raise ValueError(f"profile[{self.name!r}].busy_io_write_kbps must be a finite number > 0")
         if self.ipc_guard_mode is not None and self.ipc_guard_mode not in VALID_IPC_GUARD_MODES:
             raise ValueError(
                 f"Invalid profile[{self.name!r}].ipc_guard_mode={self.ipc_guard_mode!r}; expected {VALID_IPC_GUARD_MODES}"
@@ -534,12 +545,13 @@ class Config:
                 short = cls.rsplit(".", 1)[-1]
                 if short in mode_map:
                     return mode_map[short]
-        for token in _candidate_tokens(unit_name, resource_class):
+        tokens = _candidate_tokens(unit_name, resource_class) | app_identity_tokens(unit_name, resource_class)
+        for token in tokens:
             if token in mode_map:
                 return mode_map[token]
         for pattern, mode in self.app_modes:
             if any(ch in pattern for ch in "*?["):
-                for token in _candidate_tokens(unit_name, resource_class):
+                for token in tokens:
                     if fnmatch.fnmatchcase(token, pattern):
                         return mode
         return self.trigger_mode
@@ -557,12 +569,13 @@ class Config:
                 short = cls.rsplit(".", 1)[-1]
                 if short in delay_map:
                     return delay_map[short]
-        for token in _candidate_tokens(unit_name, resource_class):
+        tokens = _candidate_tokens(unit_name, resource_class) | app_identity_tokens(unit_name, resource_class)
+        for token in tokens:
             if token in delay_map:
                 return delay_map[token]
         for pattern, delay in self.app_delays:
             if any(ch in pattern for ch in "*?["):
-                for token in _candidate_tokens(unit_name, resource_class):
+                for token in tokens:
                     if fnmatch.fnmatchcase(token, pattern):
                         return delay
         return self.debounce_seconds
@@ -583,15 +596,17 @@ class Config:
         if (
             not isinstance(self.busy_cpu_percent, (int, float))
             or isinstance(self.busy_cpu_percent, bool)
+            or not math.isfinite(self.busy_cpu_percent)
             or self.busy_cpu_percent <= 0
         ):
-            raise ValueError("busy_cpu_percent must be a positive number")
+            raise ValueError("busy_cpu_percent must be a finite positive number")
         if (
             not isinstance(self.busy_io_write_kbps, (int, float))
             or isinstance(self.busy_io_write_kbps, bool)
+            or not math.isfinite(self.busy_io_write_kbps)
             or self.busy_io_write_kbps <= 0
         ):
-            raise ValueError("busy_io_write_kbps must be a positive number")
+            raise ValueError("busy_io_write_kbps must be a finite positive number")
         for app_key, app_mode in self.app_modes:
             if not isinstance(app_key, str) or not app_key.strip():
                 raise ValueError("app_modes keys must be non-empty strings")
@@ -1488,7 +1503,25 @@ def is_ignored_unix_socket_path(name: str) -> bool:
     return any(tok in cleaned for tok in _IGNORED_UNIX_SOCKET_TOKENS)
 
 
+import atexit
+
 _NETLINK_SOCK_LOCAL = threading.local()
+_NETLINK_OPEN_SOCKS: set[socket.socket] = set()
+_NETLINK_OPEN_LOCK = threading.Lock()
+
+
+def _close_cached_netlink_sockets() -> None:
+    with _NETLINK_OPEN_LOCK:
+        socks = list(_NETLINK_OPEN_SOCKS)
+        _NETLINK_OPEN_SOCKS.clear()
+    for s in socks:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+atexit.register(_close_cached_netlink_sockets)
 
 
 def query_unix_sockets_netlink() -> dict[int, tuple[int, int, str]]:
@@ -1513,6 +1546,8 @@ def query_unix_sockets_netlink() -> dict[int, tuple[int, int, str]]:
             sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG)
             sock.settimeout(0.5)
             _NETLINK_SOCK_LOCAL.sock = sock
+            with _NETLINK_OPEN_LOCK:
+                _NETLINK_OPEN_SOCKS.add(sock)
         req = struct.pack(
             "=BBHIII2I",
             socket.AF_UNIX,
@@ -1578,6 +1613,8 @@ def query_unix_sockets_netlink() -> dict[int, tuple[int, int, str]]:
     finally:
         if netlink_failed and sock is not None:
             _NETLINK_SOCK_LOCAL.sock = None
+            with _NETLINK_OPEN_LOCK:
+                _NETLINK_OPEN_SOCKS.discard(sock)
             try:
                 sock.close()
             except OSError:
@@ -1680,6 +1717,7 @@ class LinuxTrayInspector:
         self._cached_pids: set[int] = set()
         self._cache_ts: float = 0.0
         self._available: bool = False
+        self._generation: int = 0
         try:
             import gi
 
@@ -1723,8 +1761,10 @@ class LinuxTrayInspector:
         lock = getattr(self, "_lock", None)
         if lock is not None:
             with lock:
+                self._generation = getattr(self, "_generation", 0) + 1
                 self._cache_ts = 0.0
         else:
+            self._generation = getattr(self, "_generation", 0) + 1
             self._cache_ts = 0.0
         if bool(getattr(self, "_non_blocking", False)):
             self.trigger_refresh()
@@ -1784,12 +1824,26 @@ class LinuxTrayInspector:
 
     def _bg_refresh(self) -> None:
         try:
-            pids, avail = self._query_tray_sync()
-            end_ts = time.monotonic()
-            with self._lock:
-                self._cached_pids = pids
-                self._available = avail
-                self._cache_ts = end_ts
+            pids: set[int] = set()
+            avail = False
+            for _ in range(3):
+                with self._lock:
+                    gen_before = getattr(self, "_generation", 0)
+                pids, avail = self._query_tray_sync()
+                end_ts = time.monotonic()
+                with self._lock:
+                    if getattr(self, "_generation", 0) == gen_before:
+                        self._cached_pids = pids
+                        self._available = avail
+                        self._cache_ts = end_ts
+                        break
+            else:
+                with self._lock:
+                    self._cached_pids = pids
+                    self._available = avail
+                    self._cache_ts = 0.0
+        except Exception as exc:
+            LOGGER.debug("Background tray refresh failed: %s", exc)
         finally:
             with self._lock:
                 self._refreshing = False
@@ -2225,6 +2279,8 @@ class PipeWireAudioInspector:
                 ["pw-dump"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=self.timeout_seconds,
                 check=True,
             )
@@ -2240,6 +2296,8 @@ class PipeWireAudioInspector:
                     ["pactl", "-f", "json", "list", subcmd],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=self.timeout_seconds,
                     check=True,
                 )
@@ -2257,6 +2315,11 @@ class PipeWireAudioInspector:
             with self._lock:
                 self._cached_pids = set(pids)
                 self._cached_app_ids = set(app_ids)
+                self._cache_ts = end_ts
+        except Exception as exc:
+            LOGGER.warning("Background audio refresh failed: %s", exc)
+            end_ts = time.monotonic()
+            with self._lock:
                 self._cache_ts = end_ts
         finally:
             with self._lock:
@@ -2779,6 +2842,7 @@ class DesktopInhibitorInspector:
             except Exception as exc:
                 LOGGER.warning("System D-Bus unavailable for logind inhibitor guard: %s", exc)
                 self._system_bus = None
+        self._unsupported_methods: set[str] = set()
         self._cache_ttl = max(0.0, float(cache_ttl))
         self._cache = (
             _AsyncRefreshCache(
@@ -2792,44 +2856,79 @@ class DesktopInhibitorInspector:
             else None
         )
 
+    @staticmethod
+    def _is_permanent_dbus_unsupported(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(
+            tok in msg
+            for tok in (
+                "unknownmethod",
+                "unknowninterface",
+                "unknownobject",
+                "unknownproperty",
+                "no such property",
+                "invalidargs",
+            )
+        )
+
     def _query_powerdevil_inhibitions(self) -> list[Any]:
+        unsupported = getattr(self, "_unsupported_methods", None)
+        if unsupported is None:
+            unsupported = set()
+            self._unsupported_methods = unsupported
         # Prefer Plasma 6.5+ ActiveInhibitions property, falling back to ListInhibitions method.
+        if "powerdevil:ActiveInhibitions" not in unsupported:
+            try:
+                res = self._session_bus.call_sync(
+                    POWERDEVIL_DBUS_NAME,
+                    POWERDEVIL_POLICY_PATH,
+                    DBUS_PROPERTIES_IFACE,
+                    "Get",
+                    self._GLib.Variant("(ss)", (POWERDEVIL_POLICY_IFACE, "ActiveInhibitions")),
+                    None,
+                    self._Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                )
+                raw = res.unpack()[0]
+                if hasattr(raw, "unpack"):
+                    raw = raw.unpack()
+                if isinstance(raw, (list, tuple)):
+                    return list(raw)
+            except Exception as exc:
+                if self._is_permanent_dbus_unsupported(exc):
+                    unsupported.add("powerdevil:ActiveInhibitions")
+
+        if "powerdevil:ListInhibitions" in unsupported:
+            return []
         try:
             res = self._session_bus.call_sync(
                 POWERDEVIL_DBUS_NAME,
                 POWERDEVIL_POLICY_PATH,
-                DBUS_PROPERTIES_IFACE,
-                "Get",
-                self._GLib.Variant("(ss)", (POWERDEVIL_POLICY_IFACE, "ActiveInhibitions")),
+                POWERDEVIL_POLICY_IFACE,
+                "ListInhibitions",
+                None,
                 None,
                 self._Gio.DBusCallFlags.NONE,
-                1500,
+                2000,
                 None,
             )
-            raw = res.unpack()[0]
-            if hasattr(raw, "unpack"):
-                raw = raw.unpack()
-            if isinstance(raw, (list, tuple)):
-                return list(raw)
-        except Exception:
-            pass
-
-        res = self._session_bus.call_sync(
-            POWERDEVIL_DBUS_NAME,
-            POWERDEVIL_POLICY_PATH,
-            POWERDEVIL_POLICY_IFACE,
-            "ListInhibitions",
-            None,
-            None,
-            self._Gio.DBusCallFlags.NONE,
-            2000,
-            None,
-        )
-        raw_pd = res.unpack()[0]
-        return list(raw_pd) if isinstance(raw_pd, (list, tuple)) else []
+            raw_pd = res.unpack()[0]
+            return list(raw_pd) if isinstance(raw_pd, (list, tuple)) else []
+        except Exception as exc:
+            if self._is_permanent_dbus_unsupported(exc):
+                unsupported.add("powerdevil:ListInhibitions")
+            raise
 
     def _query_screensaver_inhibitions(self) -> list[Any]:
+        unsupported = getattr(self, "_unsupported_methods", None)
+        if unsupported is None:
+            unsupported = set()
+            self._unsupported_methods = unsupported
         for path in ("/org/freedesktop/ScreenSaver", "/ScreenSaver"):
+            key = f"screensaver:{path}"
+            if key in unsupported:
+                continue
             try:
                 res = self._session_bus.call_sync(
                     "org.freedesktop.ScreenSaver",
@@ -2845,7 +2944,9 @@ class DesktopInhibitorInspector:
                 raw = res.unpack()[0]
                 if isinstance(raw, (list, tuple)):
                     return list(raw)
-            except Exception:
+            except Exception as exc:
+                if self._is_permanent_dbus_unsupported(exc):
+                    unsupported.add(key)
                 continue
         return []
 
@@ -3001,7 +3102,7 @@ class GioSystemdBackend:
     (FreezeUnit / ThawUnit) so systemd FreezerState always stays synchronized.
     """
 
-    def __init__(self, bus: Any | None = None, pid_cache_ttl: float = 2.0) -> None:
+    def __init__(self, bus: Any | None = None, pid_cache_ttl: float = 15.0) -> None:
         import gi
 
         gi.require_version("Gio", "2.0")
@@ -3013,17 +3114,24 @@ class GioSystemdBackend:
         self._pid_cache_ttl = max(0.0, float(pid_cache_ttl))
         self._pid_cache: dict[int, tuple[float, str | None]] = {}
         self._pid_cache_lock = threading.Lock()
+        self._cgroup_cache: dict[str, str] = {}
+        self._cgroup_cache_lock = threading.Lock()
 
     def invalidate_pid_cache(self, pid: int | None = None) -> None:
         cache = getattr(self, "_pid_cache", None)
         lock = getattr(self, "_pid_cache_lock", None)
-        if cache is None or lock is None:
-            return
-        with lock:
-            if pid is None:
-                cache.clear()
-            else:
-                cache.pop(pid, None)
+        if cache is not None and lock is not None:
+            with lock:
+                if pid is None:
+                    cache.clear()
+                else:
+                    cache.pop(pid, None)
+        if pid is None:
+            cg_cache = getattr(self, "_cgroup_cache", None)
+            cg_lock = getattr(self, "_cgroup_cache_lock", None)
+            if cg_cache is not None and cg_lock is not None:
+                with cg_lock:
+                    cg_cache.clear()
 
     def _call_manager(self, method: str, params: Any | None = None, timeout_ms: int = 5000) -> Any:
         return self._bus.call_sync(
@@ -3069,21 +3177,21 @@ class GioSystemdBackend:
                     return cached[1]
 
         resolved: str | None = None
+        cgroup_path = Path(f"/proc/{pid}/cgroup")
         try:
-            res = self._call_manager("GetUnitByPID", self._GLib.Variant("(u)", (pid,)))
-            unit_path = res.unpack()[0]
-            unit_id = self._get_unit_property(unit_path, "Id")
-            if isinstance(unit_id, str) and unit_id:
-                resolved = unit_id
-        except Exception as exc:
-            LOGGER.debug("GetUnitByPID(%d) via D-Bus failed (%s); trying /proc fallback", pid, exc)
+            resolved = parse_cgroup_unit(cgroup_path.read_text(encoding="utf-8"))
+        except OSError:
+            resolved = None
 
         if resolved is None:
-            cgroup_path = Path(f"/proc/{pid}/cgroup")
             try:
-                resolved = parse_cgroup_unit(cgroup_path.read_text(encoding="utf-8"))
-            except OSError:
-                resolved = None
+                res = self._call_manager("GetUnitByPID", self._GLib.Variant("(u)", (pid,)))
+                unit_path = res.unpack()[0]
+                unit_id = self._get_unit_property(unit_path, "Id")
+                if isinstance(unit_id, str) and unit_id:
+                    resolved = unit_id
+            except Exception as exc:
+                LOGGER.debug("GetUnitByPID(%d) via D-Bus failed: %s", pid, exc)
 
         if ttl > 0.0 and cache is not None and lock is not None:
             with lock:
@@ -3095,12 +3203,20 @@ class GioSystemdBackend:
                 cache[pid] = (time.monotonic(), resolved)
         return resolved
 
+    def _evict_cgroup_cache(self, unit_name: str) -> None:
+        cg_cache = getattr(self, "_cgroup_cache", None)
+        cg_lock = getattr(self, "_cgroup_cache_lock", None)
+        if cg_cache is not None and cg_lock is not None:
+            with cg_lock:
+                cg_cache.pop(unit_name, None)
+
     def _get_unit_path_status(self, unit_name: str) -> tuple[str | None, str]:
         try:
             res = self._call_manager("GetUnit", self._GLib.Variant("(s)", (unit_name,)))
             return str(res.unpack()[0]), "ok"
         except Exception as exc:
             if _is_no_such_unit_error(exc):
+                self._evict_cgroup_cache(unit_name)
                 return None, "not-found"
             LOGGER.debug("GetUnit(%s) transient D-Bus error: %s", unit_name, exc)
             return None, "unknown"
@@ -3110,14 +3226,30 @@ class GioSystemdBackend:
         return unit_path
 
     def get_control_group(self, unit_name: str) -> str | None:
+        cg_cache = getattr(self, "_cgroup_cache", None)
+        cg_lock = getattr(self, "_cgroup_cache_lock", None)
+        if cg_cache is not None and cg_lock is not None:
+            with cg_lock:
+                cached = cg_cache.get(unit_name)
+                if cached:
+                    return cached
         unit_path = self._get_unit_path(unit_name)
         if not unit_path:
+            self._evict_cgroup_cache(unit_name)
             return None
         iface = SYSTEMD_SCOPE_IFACE if unit_name.endswith(".scope") else SYSTEMD_SERVICE_IFACE
         try:
             cg = self._get_property(unit_path, iface, "ControlGroup")
-            return str(cg) if cg else None
+            cg_str = str(cg) if cg else None
+            if cg_str and cg_cache is not None and cg_lock is not None:
+                with cg_lock:
+                    if len(cg_cache) >= 512:
+                        cg_cache.clear()
+                    cg_cache[unit_name] = cg_str
+            return cg_str
         except Exception as exc:
+            if _is_no_such_unit_error(exc):
+                self._evict_cgroup_cache(unit_name)
             LOGGER.debug("ControlGroup lookup failed for %s: %s", unit_name, exc)
             return None
 
@@ -3132,6 +3264,18 @@ class GioSystemdBackend:
             LOGGER.debug("CanFreeze lookup failed for %s: %s", unit_name, exc)
             return False
 
+    def get_freezer_state_by_path(self, unit_path: str) -> str:
+        if not unit_path:
+            return "not-found"
+        try:
+            val = self._get_unit_property(unit_path, "FreezerState")
+            return str(val)
+        except Exception as exc:
+            if _is_no_such_unit_error(exc):
+                return "not-found"
+            LOGGER.debug("FreezerState lookup failed for path %s: %s", unit_path, exc)
+            return "unknown"
+
     def get_freezer_state(self, unit_name: str) -> str:
         unit_path, status = self._get_unit_path_status(unit_name)
         if not unit_path:
@@ -3141,6 +3285,7 @@ class GioSystemdBackend:
             return str(val)
         except Exception as exc:
             if _is_no_such_unit_error(exc):
+                self._evict_cgroup_cache(unit_name)
                 return "not-found"
             LOGGER.debug("FreezerState lookup failed for %s: %s", unit_name, exc)
             return "unknown"
@@ -3188,6 +3333,31 @@ class GioSystemdBackend:
             if raise_on_error:
                 raise
             return self.list_running_scopes()
+
+    def list_app_units_with_paths(self, *, raise_on_error: bool = False) -> list[tuple[str, str]]:
+        """List active, abandoned, or deactivating app units along with their D-Bus object paths."""
+        try:
+            res = self._call_manager(
+                "ListUnitsByPatterns",
+                self._GLib.Variant(
+                    "(asas)",
+                    (
+                        ["running", "abandoned", "stop-sigterm", "stop-sigkill", "final-sigterm"],
+                        ["*.scope", "app-*@*.service"],
+                    ),
+                ),
+            )
+            units = res.unpack()[0]
+            return [
+                (str(u[0]), str(u[6]))
+                for u in units
+                if u and len(u) > 6 and is_freezable_app_unit_type(str(u[0]))
+            ]
+        except Exception as exc:
+            LOGGER.debug("ListUnitsByPatterns (app units with paths) failed: %s", exc)
+            if raise_on_error:
+                raise
+            return []
 
 
 class FreezerController:
@@ -3334,6 +3504,13 @@ class FreezerController:
                     elif new_cfg.skip_tray_only_apps:
                         open_set = self._open_window_units()
                         protected |= (t_set - open_set)
+                else:
+                    if new_cfg.ipc_guard_mode == "keep_awake":
+                        protected |= set(self.frozen_units)
+                    elif new_cfg.skip_tray_only_apps and self.tracked_windows:
+                        open_set = self._open_window_units()
+                        if open_set:
+                            protected |= (set(self.frozen_units) - open_set)
             if new_cfg.ipc_guard_mode == "keep_awake":
                 for unit_name in list(self.frozen_units):
                     if unit_name not in protected and self.ipc_inspector.unit_has_listening_service(unit_name):
@@ -3638,6 +3815,7 @@ class FreezerController:
                 self._ipc_cooldown_until.get(unit_name, 0.0),
                 ts + WINDOW_WAKE_COOLDOWN_SECONDS,
             )
+            had_pending = unit_name in self._pending_timers
             self._cancel_timer(unit_name)
             self.postponed_units.pop(unit_name, None)
             if self._is_unit_frozen_live(unit_name):
@@ -3666,6 +3844,21 @@ class FreezerController:
                                     u, c, reason=r
                                 ),
                             )
+            elif had_pending and not self.paused and not self._is_focused_unit(unit_name):
+                cls = cleaned_class or self._resolve_unit_class(unit_name)
+                unit_mode = self._effective_unit_mode(unit_name, cls)
+                if unit_mode == "unfocused" or self._is_fullscreen_trigger_active():
+                    recheck = max(
+                        int(WINDOW_WAKE_COOLDOWN_SECONDS) + 1,
+                        self._effective_unit_delay(unit_name, cls),
+                    )
+                    self._schedule_timer(
+                        unit_name,
+                        recheck,
+                        lambda u=unit_name, c=cls, r=post_reason: self._execute_single_freeze(
+                            u, c, reason=r
+                        ),
+                    )
         return any_thawed
 
     def on_ipc_wake(
@@ -3676,19 +3869,25 @@ class FreezerController:
         if not unit:
             return False
         ts = time.monotonic() if now is None else now
-        recent = [t for t in self._wake_history.get(unit, ()) if (ts - t) < 300.0]
-        recent.append(ts)
-        self._wake_history[unit] = recent[-6:]
-        cooldown = min(
-            300.0,
-            IPC_WAKE_COOLDOWN_SECONDS * (2 ** max(0, len(recent) - 2)),
-        )
+        had_pending = unit in self._pending_timers
+        is_frozen = self._is_unit_frozen_live(unit)
+        if is_frozen or had_pending:
+            recent = [t for t in self._wake_history.get(unit, ()) if (ts - t) < 300.0]
+            recent.append(ts)
+            self._wake_history[unit] = recent[-6:]
+            cooldown = min(
+                300.0,
+                IPC_WAKE_COOLDOWN_SECONDS * (2 ** max(0, len(recent) - 2)),
+            )
+        else:
+            cooldown = float(IPC_WAKE_COOLDOWN_SECONDS)
         self._ipc_cooldown_until[unit] = max(
             self._ipc_cooldown_until.get(unit, 0.0),
             ts + cooldown,
         )
         self._cancel_timer(unit)
-        if self._is_unit_frozen_live(unit):
+        self.postponed_units.pop(unit, None)
+        if is_frozen:
             LOGGER.info(
                 "Waking frozen unit %s due to %s (grace=%ds)",
                 unit,
@@ -3709,6 +3908,16 @@ class FreezerController:
                         lambda u=unit, c=cls: self._execute_single_freeze(u, c, reason="post_ipc_wake"),
                     )
             return thawed
+        if had_pending and not self.paused and not self._is_focused_unit(unit):
+            cls = self._resolve_unit_class(unit)
+            unit_mode = self._effective_unit_mode(unit, cls)
+            if unit_mode == "unfocused" or self._is_fullscreen_trigger_active():
+                recheck = int(cooldown) + 1
+                self._schedule_timer(
+                    unit,
+                    recheck,
+                    lambda u=unit, c=cls: self._execute_single_freeze(u, c, reason="post_ipc_wake"),
+                )
         return False
 
     def on_app_launch_wake(
@@ -3724,6 +3933,7 @@ class FreezerController:
             self._ipc_cooldown_until.get(unit, 0.0),
             ts + LAUNCH_WAKE_COOLDOWN_SECONDS,
         )
+        had_pending = unit in self._pending_timers
         self._cancel_timer(unit)
         self.postponed_units.pop(unit, None)
         if self._is_unit_frozen_live(unit):
@@ -3750,6 +3960,19 @@ class FreezerController:
                         lambda u=unit, c=cls: self._execute_single_freeze(u, c, reason="post_launch_wake"),
                     )
             return thawed
+        if had_pending and not self.paused and not self._is_focused_unit(unit):
+            cls = self._resolve_unit_class(unit)
+            unit_mode = self._effective_unit_mode(unit, cls)
+            if unit_mode == "unfocused" or self._is_fullscreen_trigger_active():
+                recheck = max(
+                    int(LAUNCH_WAKE_COOLDOWN_SECONDS) + 1,
+                    self._effective_unit_delay(unit, cls),
+                )
+                self._schedule_timer(
+                    unit,
+                    recheck,
+                    lambda u=unit, c=cls: self._execute_single_freeze(u, c, reason="post_launch_wake"),
+                )
         return False
 
     def on_app_launch_detected(
@@ -3834,16 +4057,21 @@ class FreezerController:
         """Wake target unit(s) (plus Flatpak/Zypak siblings & XEmbed fallback) on tray/D-Bus calls."""
         cleaned_unit = unit_name.strip()
         xembed = is_xembed_proxy or ("xembedsniproxy" in cleaned_unit.lower())
+        active_pool = (
+            set(self.frozen_units)
+            | set(self.dry_run_frozen_units)
+            | {k for k in self._pending_timers if k != self.FULLSCREEN_TIMER_KEY}
+        )
+        if not active_pool:
+            return []
         targets: list[str] = []
         if xembed:
-            pool = (
-                set(self.frozen_units)
-                | set(self.dry_run_frozen_units)
-                | {k for k in self._pending_timers if k != self.FULLSCREEN_TIMER_KEY}
-            )
-            targets = sorted(u for u in pool if u and not is_denylisted(u))
+            targets = sorted(u for u in active_pool if u and not is_denylisted(u))
         elif cleaned_unit:
-            targets = self._matching_app_units(cleaned_unit)
+            targets = [
+                u for u in self._matching_app_units(cleaned_unit, pool=active_pool)
+                if u in active_pool
+            ]
 
         woken: list[str] = []
         for target in targets:
@@ -3912,15 +4140,21 @@ class FreezerController:
             | set(self.frozen_units)
             | set(self.dry_run_frozen_units)
         )
+        token_to_units: dict[str, set[str]] = {}
+        for cand in pool:
+            if not cand or not is_freezable_app_unit_type(cand) or is_denylisted(cand):
+                continue
+            for tok in app_identity_tokens(cand, self._unit_classes.get(cand, "")):
+                token_to_units.setdefault(tok, set()).add(cand)
         for pid in list(pids):
             u = self.backend.get_unit_by_pid(pid)
             if u:
                 units.add(u)
-                for sibling in self._matching_app_units(u, pool=pool):
-                    units.add(sibling)
+                for tok in app_identity_tokens(u, ""):
+                    units.update(token_to_units.get(tok, ()))
         for cls in list(classes):
-            for sibling in self._matching_app_units(None, cls, pool=pool):
-                units.add(sibling)
+            for tok in app_identity_tokens("", cls):
+                units.update(token_to_units.get(tok, ()))
         return units
 
     def on_visible_windows_changed(self, items: Any) -> None:
@@ -3988,29 +4222,44 @@ class FreezerController:
                 self.tracked_windows[pid] = cleaned_class
             primary_unit = self.backend.get_unit_by_pid(pid)
 
-        resolved_units = (
-            self._matching_app_units(primary_unit, cleaned_class)
-            if (primary_unit or cleaned_class)
-            else []
-        )
-        # Also catch tracked/frozen units whose recorded class exactly matches cleaned_class
-        if cleaned_class:
-            cls_lower = cleaned_class.lower()
-            cls_tokens = app_identity_tokens("", cleaned_class)
-            pool = (
+        focus_pool: set[str] | None = None
+        if primary_unit or cleaned_class:
+            focus_pool = (
                 set(self.backend.list_running_scopes())
                 | set(self.frozen_units)
                 | set(self.dry_run_frozen_units)
+                | {k for k in self._pending_timers if k != self.FULLSCREEN_TIMER_KEY}
             )
-            for candidate in sorted(pool):
-                if candidate in resolved_units or is_denylisted(candidate):
+            resolved_units = self._matching_app_units(primary_unit, cleaned_class, pool=focus_pool)
+        else:
+            resolved_units = []
+        # Also catch tracked/frozen units whose recorded class exactly matches cleaned_class
+        if cleaned_class and focus_pool is not None:
+            cls_lower = cleaned_class.lower()
+            cls_tokens = app_identity_tokens("", cleaned_class)
+            resolved_set = set(resolved_units)
+            unit_to_tracked_cls: dict[str, str] | None = None
+            for candidate in sorted(focus_pool):
+                if candidate in resolved_set or is_denylisted(candidate):
                     continue
-                cand_cls = self._resolve_unit_class(candidate)
+                cand_cls = self._unit_classes.get(candidate)
+                if not cand_cls:
+                    if unit_to_tracked_cls is None:
+                        unit_to_tracked_cls = {}
+                        for t_pid, t_cls in self.tracked_windows.items():
+                            if t_cls:
+                                t_u = self.backend.get_unit_by_pid(t_pid)
+                                if t_u and t_u not in unit_to_tracked_cls:
+                                    unit_to_tracked_cls[t_u] = t_cls
+                    cand_cls = unit_to_tracked_cls.get(candidate) or extract_scope_slug(candidate)
+                    if candidate in unit_to_tracked_cls:
+                        self._unit_classes[candidate] = cand_cls
                 if cand_cls.lower() == cls_lower or (
                     cls_tokens and (cls_tokens & app_identity_tokens(candidate, cand_cls))
                 ):
                     resolved_units.append(candidate)
-            resolved_units = sorted(set(resolved_units))
+                    resolved_set.add(candidate)
+            resolved_units = sorted(resolved_set)
 
         resolved_unit: str | None = (
             primary_unit if primary_unit else (resolved_units[0] if resolved_units else None)
@@ -4160,7 +4409,8 @@ class FreezerController:
         stale_entry_keys: list[str] = []
         stale_legacy_pids: list[int] = []
 
-        running_pool = set(self.backend.list_running_scopes())
+        running_scopes = self.backend.list_running_scopes()
+        running_pool = set(running_scopes)
         seen_entry_pids: set[int] = set()
         for win_key, (pid, cls) in list(self._tracked_window_entries.items()):
             if pid > 0:
@@ -4211,7 +4461,7 @@ class FreezerController:
             self.visible_pids.discard(pid)
 
         # Also discover allowlisted app-* units started before the daemon launched.
-        for scope in self.backend.list_running_scopes():
+        for scope in running_scopes:
             if scope in candidates:
                 continue
             if self.is_unit_eligible(scope, ""):
@@ -4257,7 +4507,7 @@ class FreezerController:
     ) -> str | None:
         if unit_name in inhibited_units:
             return inhibited_units[unit_name]
-        for token in _candidate_tokens(unit_name, resource_class):
+        for token in _candidate_tokens(unit_name, resource_class) | app_identity_tokens(unit_name, resource_class):
             if token in inhibited_apps:
                 return inhibited_apps[token]
         return None
@@ -4568,13 +4818,29 @@ class FreezerController:
 
         # Persist intent before freezing so SIGKILL/crash leaves unit recoverable.
         self.frozen_units.add(unit_name)
-        self.state_store.save(self.frozen_units)
+        try:
+            self.state_store.save(self.frozen_units)
+        except OSError as exc:
+            self.frozen_units.discard(unit_name)
+            LOGGER.error("Failed to persist freeze state for %s before freezing: %s", unit_name, exc)
+            return "failed"
         try:
             self.backend.freeze_unit(unit_name)
         except Exception as exc:
-            self.frozen_units.discard(unit_name)
-            self.state_store.save(self.frozen_units)
             LOGGER.error("Failed to freeze %s via systemd: %s", unit_name, exc)
+            live_state = self.backend.get_freezer_state(unit_name).strip().lower()
+            if live_state in self._FROZEN_SYSTEMD_STATES or live_state == "unknown":
+                self._thaw_unit(unit_name, reason="freeze_error_rollback")
+            else:
+                self.frozen_units.discard(unit_name)
+                try:
+                    self.state_store.save(self.frozen_units)
+                except OSError as save_exc:
+                    LOGGER.warning(
+                        "Failed to update state store after freeze failure for %s: %s",
+                        unit_name,
+                        save_exc,
+                    )
             return "failed"
 
         inv_fn = getattr(self.ipc_inspector, "invalidate_unit", None)
@@ -4620,7 +4886,10 @@ class FreezerController:
         inv_fn = getattr(self.ipc_inspector, "invalidate_unit", None)
         if callable(inv_fn):
             inv_fn(unit_name)
-        self.state_store.save(self.frozen_units)
+        try:
+            self.state_store.save(self.frozen_units)
+        except OSError as exc:
+            LOGGER.warning("Failed to persist thawed state for %s: %s", unit_name, exc)
         self.resource_monitor.note_thawed(unit_name)
         self._notify_state_change()
         return True
@@ -4813,7 +5082,11 @@ class FreezerController:
             if self._thaw_unit(unit_name, reason=reason):
                 thawed.append(unit_name)
             else:
-                self.frozen_units.add(unit_name)
+                live_state = self.backend.get_freezer_state(unit_name).strip().lower()
+                if live_state in self._FROZEN_SYSTEMD_STATES or live_state == "unknown":
+                    self.frozen_units.add(unit_name)
+                else:
+                    self.frozen_units.discard(unit_name)
 
         if self.dry_run_frozen_units:
             for unit_name in sorted(self.dry_run_frozen_units):
@@ -4821,10 +5094,13 @@ class FreezerController:
                 thawed.append(unit_name)
             self.dry_run_frozen_units.clear()
 
-        if self.frozen_units:
-            self.state_store.save(self.frozen_units)
-        else:
-            self.state_store.clear()
+        try:
+            if self.frozen_units:
+                self.state_store.save(self.frozen_units)
+            else:
+                self.state_store.clear()
+        except OSError as exc:
+            LOGGER.warning("Failed to update state store after thaw_all: %s", exc)
         return thawed
 
     def toggle_paused(self) -> bool:

@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -56,6 +57,8 @@ class FakeScheduler:
         self._next_id += 1
         self.scheduled[tid] = (delay_seconds, callback)
         return tid
+
+    schedule = schedule_once
 
     def cancel(self, timer_id: int) -> None:
         self.scheduled.pop(timer_id, None)
@@ -571,6 +574,429 @@ console.log(JSON.stringify({
         self.assertEqual(data["afterRemFs"], [])
         self.assertEqual(data["immediateStackCalls"], 0)
 
+
+
+class TestTask3CoreCorrectnessAndPerf(unittest.TestCase):
+    def test_f6_freeze_error_rollback_and_state_store_oserror(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            u1 = "app-firefox-101.scope"
+            u2 = "app-discord-102.scope"
+            be = FakeSystemdBackend(scopes=[u1, u2])
+            store = fc.StateStore(root / "state.json")
+            ctrl = fc.FreezerController(
+                config=fc.Config(
+                    allowlist=("firefox", "discord"),
+                    skip_if_playing_audio=False,
+                    skip_if_busy=False,
+                    skip_if_inhibited=False,
+                    skip_tray_only_apps=False,
+                    skip_fuse_mounts=False,
+                    dry_run=False,
+                ),
+                backend=be,
+                scheduler=FakeScheduler(),
+                state_store=store,
+                audio_inspector=_FakeAudioTTL(60.0, lambda: 1.0),
+            )
+
+            # (a) Pre-freeze state_store.save OSError must not leave unit in frozen_units
+            with mock.patch.object(store, "save", side_effect=OSError("disk full")):
+                res = ctrl._freeze_if_safe(u1, "firefox", "test")
+            self.assertEqual(res, "failed")
+            self.assertNotIn(u1, ctrl.frozen_units)
+
+            # (b) freeze_unit throws AFTER freezing took effect -> rollback thaw; if thaw fails, stay tracked
+            def fail_after_freeze(unit: str) -> None:
+                be.frozen.add(unit)
+                raise TimeoutError("dbus reply timeout")
+
+            thaw_attempts: list[str] = []
+
+            def fail_thaw(unit: str) -> None:
+                thaw_attempts.append(unit)
+                raise RuntimeError("thaw failed")
+
+            with (
+                mock.patch.object(be, "freeze_unit", side_effect=fail_after_freeze),
+                mock.patch.object(be, "thaw_unit", side_effect=fail_thaw),
+            ):
+                res2 = ctrl._freeze_if_safe(u1, "firefox", "test")
+            self.assertEqual(res2, "failed")
+            self.assertEqual(thaw_attempts, [u1])
+            self.assertIn(u1, ctrl.frozen_units)
+            self.assertIn(u1, store.load())
+
+            # (c) _thaw_unit state_store.save OSError must NOT abort thaw_all for remaining units
+            ctrl.frozen_units.update({u1, u2})
+            be.frozen.add(u1)
+            be.frozen.add(u2)
+            with (
+                mock.patch.object(store, "save", side_effect=OSError("ENOSPC")),
+                mock.patch.object(store, "clear", side_effect=OSError("ENOSPC")),
+            ):
+                thawed = ctrl.thaw_all("shutdown")
+            self.assertEqual(set(thawed), {u1, u2})
+            self.assertEqual(be.get_freezer_state(u1), "running")
+            self.assertEqual(be.get_freezer_state(u2), "running")
+
+    def test_f9_wake_preserves_pending_freeze_skips_unfrozen_backoff_and_filters_fast(self) -> None:
+        import threading
+        import freezerctld
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            u_bg = "app-discord-101.scope"
+            u_fg = "app-kitty-200.scope"
+            be = FakeSystemdBackend(scopes=[u_bg, u_fg])
+            be.pid_to_unit[101] = u_bg
+            be.pid_to_unit[200] = u_fg
+            sched = FakeScheduler()
+            ctrl = fc.FreezerController(
+                config=fc.Config(
+                    allowlist=("discord",),
+                    trigger_mode="unfocused",
+                    debounce_seconds=5,
+                    skip_if_playing_audio=False,
+                    skip_if_busy=False,
+                    skip_if_inhibited=False,
+                    skip_tray_only_apps=False,
+                    skip_fuse_mounts=False,
+                    dry_run=False,
+                ),
+                backend=be,
+                scheduler=sched,
+                state_store=fc.StateStore(root / "state.json"),
+                audio_inspector=_FakeAudioTTL(60.0, lambda: 1.0),
+            )
+
+            # (a) Pending freeze cancelled by on_ipc_wake must be rescheduled after cooldown
+            ctrl.on_focus_changed(200, "kitty", False)
+            self.assertIn(u_bg, ctrl._pending_timers)
+            orig_tid = ctrl._pending_timers[u_bg]
+            ctrl.on_ipc_wake(u_bg, "dbus:ping", now=100.0)
+            self.assertIn(u_bg, ctrl._pending_timers)
+            self.assertNotEqual(ctrl._pending_timers[u_bg], orig_tid)
+
+            # (b) Repeated on_ipc_wake on an UNFROZEN unit with NO pending timer must NOT grow _wake_history
+            ctrl._cancel_timer(u_bg)
+            ctrl._wake_history.clear()
+            for t in (200.0, 205.0, 210.0, 215.0):
+                ctrl.on_ipc_wake(u_bg, "noise", now=t)
+            self.assertEqual(ctrl._wake_history.get(u_bg, []), [])
+
+            # (c) on_tray_or_dbus_wake with no frozen/pending units must NOT call list_running_scopes
+            list_calls = 0
+            orig_list = be.list_running_scopes
+
+            def spy_list():
+                nonlocal list_calls
+                list_calls += 1
+                return orig_list()
+
+            with mock.patch.object(be, "list_running_scopes", side_effect=spy_list):
+                res = ctrl.on_tray_or_dbus_wake(u_bg, "dbus:Activate", is_launch=False)
+            self.assertEqual(res, [])
+            self.assertEqual(list_calls, 0)
+
+            # (d) Daemon _on_wake_dbus_message early-returns when no units are frozen/pending
+            daemon = object.__new__(freezerctld.FreezerCTLDaemon)
+            daemon.controller = ctrl
+            daemon._wake_monitor_active = True
+            daemon._wake_lock = threading.Lock()
+            daemon._pending_wake_keys = set()
+            daemon._priority_wake_keys = set()
+            daemon._wake_executor = mock.Mock()
+            msg = mock.Mock()
+            msg.get_message_type.return_value = freezerctld.Gio.DBusMessageType.METHOD_CALL
+            msg.get_destination.return_value = ":1.42"
+            msg.get_interface.return_value = "org.freedesktop.Application"
+            msg.get_member.return_value = "Activate"
+            msg.get_path.return_value = "/App"
+            daemon._on_wake_dbus_message(None, msg, True)
+            daemon._wake_executor.submit.assert_not_called()
+
+            # (e) _on_systemd_unit_or_job_new filters ignored prefixes BEFORE _get_systemd_job_type
+            ctrl.frozen_units.add(u_bg)
+            daemon._systemd_reloading = False
+            daemon._systemd_reloading_until = 0.0
+            daemon._get_systemd_job_type = mock.Mock(return_value="start")
+            job_params = mock.Mock()
+            job_params.unpack.return_value = (1, "/org/freedesktop/systemd1/job/1", "plasma-kded.service")
+            daemon._on_systemd_unit_or_job_new(
+                None, "", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "JobNew", job_params
+            )
+            daemon._get_systemd_job_type.assert_not_called()
+
+    def test_f10_flatpak_reverse_dns_matches_inhibitor_app_modes_and_delays(self) -> None:
+        cfg = fc.Config(
+            trigger_mode="fullscreen",
+            debounce_seconds=5,
+            app_modes=(("spotify", "unfocused"),),
+            app_delays=(("spotify", 42),),
+        )
+        u_flatpak = "app-flatpak-com.spotify.Client-999.scope"
+        self.assertEqual(cfg.get_app_mode("com.spotify.Client", u_flatpak), "unfocused")
+        self.assertEqual(cfg.get_app_delay("com.spotify.Client", u_flatpak), 42)
+
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = fc.FreezerController(
+                config=cfg,
+                backend=FakeSystemdBackend(),
+                scheduler=FakeScheduler(),
+                state_store=fc.StateStore(Path(td) / "state.json"),
+                audio_inspector=_FakeAudioTTL(60.0, lambda: 1.0),
+            )
+            reason = ctrl._find_inhibitor_reason(
+                u_flatpak, "com.spotify.Client", {}, {"spotify": "playing media"}
+            )
+            self.assertEqual(reason, "playing media")
+
+    def test_f11_audio_inspector_utf8_replace_and_bg_refresh_exception_recovery(self) -> None:
+        insp = fc.PipeWireAudioInspector(non_blocking=True, cache_ttl=10.0)
+        seen_kwargs: list[dict] = []
+
+        def fake_run(cmd, **kwargs):
+            seen_kwargs.append(kwargs)
+            proc = mock.Mock()
+            proc.stdout = "[]"
+            return proc
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            insp._query_audio_sync()
+        self.assertTrue(seen_kwargs)
+        self.assertEqual(seen_kwargs[0].get("encoding"), "utf-8")
+        self.assertEqual(seen_kwargs[0].get("errors"), "replace")
+
+        # Unexpected exception in _bg_refresh must still stamp _cache_ts so refresh doesn't loop forever
+        insp._cache_ts = 0.0
+        with mock.patch.object(insp, "_query_audio_sync", side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")):
+            insp._bg_refresh()
+        self.assertGreater(insp._cache_ts, 0.0)
+        self.assertFalse(insp._refreshing)
+
+    def test_f15_backend_caches_cgroup_prefers_proc_and_no_double_list_scopes(self) -> None:
+        be = object.__new__(fc.GioSystemdBackend)
+        be._pid_cache_ttl = 15.0
+        be._pid_cache = {}
+        be._pid_cache_lock = threading.Lock()
+        be._cgroup_cache = {}
+        be._cgroup_cache_lock = threading.Lock()
+        be._call_manager = mock.Mock()
+        be._get_unit_property = mock.Mock()
+        be._get_property = mock.Mock(return_value="/user.slice/app-firefox-1.scope")
+        be._get_unit_path = mock.Mock(return_value="/org/freedesktop/systemd1/unit/app_2dfirefox")
+
+        # (a) get_control_group caches result across calls
+        cg1 = be.get_control_group("app-firefox-1.scope")
+        cg2 = be.get_control_group("app-firefox-1.scope")
+        self.assertEqual(cg1, "/user.slice/app-firefox-1.scope")
+        self.assertEqual(cg2, cg1)
+        self.assertEqual(be._get_property.call_count, 1)
+
+        # (b) get_unit_by_pid reads /proc/<pid>/cgroup BEFORE D-Bus GetUnitByPID
+        with mock.patch.object(Path, "read_text", return_value=f"0::/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/app-firefox-123.scope\n"):
+            resolved = be.get_unit_by_pid(12345)
+        self.assertEqual(resolved, "app-firefox-123.scope")
+        be._call_manager.assert_not_called()
+
+        # (c) _collect_candidate_scopes calls list_running_scopes() only ONCE
+        with tempfile.TemporaryDirectory() as td:
+            fake_be = FakeSystemdBackend(scopes=["app-firefox-1.scope"])
+            list_calls = 0
+            orig_list = fake_be.list_running_scopes
+
+            def spy_list():
+                nonlocal list_calls
+                list_calls += 1
+                return orig_list()
+
+            ctrl = fc.FreezerController(
+                config=fc.Config(allowlist=("firefox",)),
+                backend=fake_be,
+                scheduler=FakeScheduler(),
+                state_store=fc.StateStore(Path(td) / "state.json"),
+                audio_inspector=_FakeAudioTTL(60.0, lambda: 1.0),
+            )
+            with mock.patch.object(fake_be, "list_running_scopes", side_effect=spy_list):
+                ctrl._collect_candidate_scopes()
+            self.assertEqual(list_calls, 1)
+
+    def test_f16_resolve_units_linear_and_focus_changed_single_scope_list(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            scopes = [f"app-worker{i}-{1000+i}.scope" for i in range(60)]
+            scopes.append("app-flatpak-com.discordapp.Discord-500.scope")
+            be = FakeSystemdBackend(scopes=scopes)
+            be.pid_to_unit[500] = "app-flatpak-com.discordapp.Discord-500.scope"
+            ctrl = fc.FreezerController(
+                config=fc.Config(allowlist=("discord",)),
+                backend=be,
+                scheduler=FakeScheduler(),
+                state_store=fc.StateStore(Path(td) / "state.json"),
+                audio_inspector=_FakeAudioTTL(60.0, lambda: 1.0),
+            )
+            # _resolve_units_for_pids_and_classes must NOT call _matching_app_units O(P+C) times
+            with mock.patch.object(ctrl, "_matching_app_units", side_effect=AssertionError("quadratic path")):
+                res = ctrl._resolve_units_for_pids_and_classes(
+                    {500}, {"worker5", "worker10", "discord"}
+                )
+            self.assertIn("app-flatpak-com.discordapp.Discord-500.scope", res)
+            self.assertIn("app-worker5-1005.scope", res)
+            self.assertIn("app-worker10-1010.scope", res)
+
+            # on_focus_changed must NOT call list_running_scopes twice before _reconcile_background_units
+            list_calls = 0
+            orig_list = be.list_running_scopes
+
+            def spy_list():
+                nonlocal list_calls
+                list_calls += 1
+                return orig_list()
+
+            with (
+                mock.patch.object(be, "list_running_scopes", side_effect=spy_list),
+                mock.patch.object(ctrl, "_reconcile_background_units"),
+            ):
+                ctrl.on_focus_changed(500, "discord", False)
+            self.assertEqual(list_calls, 1)
+
+    def test_f24_tray_inspector_generation_retries_after_concurrent_invalidate(self) -> None:
+        insp = fc.LinuxTrayInspector(session_bus=None, cache_ttl=10.0, non_blocking=True)
+        calls = 0
+
+        def fake_query():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                # Simulate invalidate() arriving mid-query (without spawning another thread since _refreshing=True)
+                insp.invalidate()
+                return {111}, True
+            return {222}, True
+
+        insp._refreshing = True
+        with mock.patch.object(insp, "_query_tray_sync", side_effect=fake_query):
+            insp._bg_refresh()
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(insp._cached_pids, {222})
+        self.assertGreater(insp._cache_ts, 0.0)
+
+    def test_f25_config_and_profile_reject_non_numeric_and_non_finite_thresholds(self) -> None:
+        for bad in ("fast", float("nan"), float("inf"), float("-inf"), True, 0, -5.0):
+            with self.assertRaises(ValueError):
+                fc.ProfileConfig(name="p", busy_cpu_percent=bad).validate()  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                fc.ProfileConfig(name="p", busy_io_write_kbps=bad).validate()  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                fc.Config(busy_cpu_percent=bad).validate()  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                fc.Config(busy_io_write_kbps=bad).validate()  # type: ignore[arg-type]
+
+    def test_f26_power_change_tray_failsafe_and_thaw_all_does_not_readd_running_unit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            u_bg = "app-discord-101.scope"
+            be = FakeSystemdBackend(scopes=[u_bg])
+            be.frozen.add(u_bg)
+
+            class _UnavailableTray:
+                def get_tray_snapshot(self):
+                    return set(), False
+
+                def is_available(self):
+                    return False
+
+                def get_tray_pids(self):
+                    return set()
+
+            cfg = fc.Config(
+                allowlist=("discord",),
+                auto_power_profiles=True,
+                ac_profile="ac_p",
+                battery_profile="bat_p",
+                profiles=(
+                    fc.ProfileConfig(name="ac_p", ipc_guard_mode="wake", skip_tray_only_apps=False),
+                    fc.ProfileConfig(name="bat_p", ipc_guard_mode="keep_awake", skip_tray_only_apps=True),
+                ),
+                dry_run=False,
+            )
+            store = fc.StateStore(root / "state.json")
+            ctrl = fc.FreezerController(
+                config=cfg,
+                backend=be,
+                scheduler=FakeScheduler(),
+                state_store=store,
+                audio_inspector=_FakeAudioTTL(60.0, lambda: 1.0),
+                tray_inspector=_UnavailableTray(),
+            )
+            ctrl.power_state = fc.PowerState(has_battery=True, on_battery=False, source="ac")
+            ctrl.frozen_units.add(u_bg)
+
+            # Switching to keep_awake while tray watcher is unavailable must fail-safe thaw frozen units
+            ctrl.on_power_state_changed(fc.PowerState(has_battery=True, on_battery=True, source="battery"))
+            self.assertNotIn(u_bg, ctrl.frozen_units)
+            self.assertEqual(be.get_freezer_state(u_bg), "running")
+
+            # thaw_all in dry_run with a stale running unit in state_store must NOT re-add it to frozen_units
+            u_stale = "app-firefox-555.scope"
+            be.frozen.discard(u_stale)
+            store.save({u_stale})
+            ctrl_dry = fc.FreezerController(
+                config=fc.Config(allowlist=("firefox",), dry_run=True),
+                backend=be,
+                scheduler=FakeScheduler(),
+                state_store=store,
+                audio_inspector=_FakeAudioTTL(60.0, lambda: 1.0),
+            )
+            ctrl_dry.thaw_all("manual")
+            self.assertNotIn(u_stale, ctrl_dry.frozen_units)
+            self.assertEqual(store.load(), set())
+
+    def test_f30_inhibitor_memoizes_unsupported_dbus_methods_and_backend_unit_paths(self) -> None:
+        insp = object.__new__(fc.DesktopInhibitorInspector)
+        insp._GLib = mock.Mock()
+        insp._GLib.Variant.side_effect = lambda sig, val: (sig, val)
+        insp._Gio = mock.Mock()
+        insp._Gio.DBusCallFlags.NONE = 0
+        insp._system_bus = None
+        insp._cache = None
+        insp._unsupported_methods = set()
+
+        calls: list[tuple[str, str]] = []
+
+        def fake_call_sync(name, path, iface, method, *_args):
+            calls.append((path, method))
+            if iface == fc.DBUS_PROPERTIES_IFACE and method == "Get":
+                raise RuntimeError("GDBus.Error:org.freedesktop.DBus.Error.InvalidArgs: No such property 'ActiveInhibitions'")
+            if method == "ListInhibitions" and path == fc.POWERDEVIL_POLICY_PATH:
+                res = mock.Mock()
+                res.unpack.return_value = ([],)
+                return res
+            raise RuntimeError("GDBus.Error:org.freedesktop.DBus.Error.UnknownMethod: Method not found")
+
+        insp._session_bus = mock.Mock()
+        insp._session_bus.call_sync.side_effect = fake_call_sync
+
+        insp._query_inhibitors_sync()
+        first_count = len(calls)
+        insp._query_inhibitors_sync()
+        second_delta = len(calls) - first_count
+        # Second call should ONLY hit the supported PowerDevil ListInhibitions, not re-probe unsupported ones
+        self.assertEqual(second_delta, 1)
+
+        # GioSystemdBackend exposes list_app_units_with_paths & get_freezer_state_by_path
+        be = object.__new__(fc.GioSystemdBackend)
+        be._GLib = mock.Mock()
+        be._GLib.Variant.side_effect = lambda sig, val: (sig, val)
+        res = mock.Mock()
+        res.unpack.return_value = (
+            [("app-firefox-1.scope", "", "", "", "", "", "/org/freedesktop/systemd1/unit/app_2dfirefox")],
+        )
+        be._call_manager = mock.Mock(return_value=res)
+        be._get_unit_property = mock.Mock(return_value="frozen")
+        pairs = be.list_app_units_with_paths(raise_on_error=True)
+        self.assertEqual(pairs, [("app-firefox-1.scope", "/org/freedesktop/systemd1/unit/app_2dfirefox")])
+        self.assertEqual(be.get_freezer_state_by_path("/org/freedesktop/systemd1/unit/app_2dfirefox"), "frozen")
 
 if __name__ == "__main__":
     unittest.main()

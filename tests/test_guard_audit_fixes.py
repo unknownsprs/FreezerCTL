@@ -799,12 +799,15 @@ class TestPhase1CTrayCore(unittest.TestCase):
                 scheduler=sched,
             )
 
-            # (a) Pending debounce timer (NOT frozen yet): tray click cancels timer & sets cooldown
+            # (a) Pending debounce timer (NOT frozen yet): tray click cancels original timer,
+            # sets cooldown, and reschedules post-cooldown freeze so the app isn't abandoned unfrozen
             ctrl.on_focus_changed(200, "kitty", False)
             self.assertIn(u_scope, ctrl._pending_timers)
+            orig_timer = ctrl._pending_timers[u_scope]
             ctrl.on_tray_or_dbus_wake(u_svc, "dbus:StatusNotifierItem.Activate", is_launch=False)
-            self.assertNotIn(u_scope, ctrl._pending_timers)
             self.assertIn(u_scope, ctrl._ipc_cooldown_until)
+            self.assertIn(u_scope, ctrl._pending_timers)
+            self.assertNotEqual(ctrl._pending_timers[u_scope], orig_timer)
 
             # (b) Flatpak launcher unit woken while sibling scope is frozen -> thaws sibling scope!
             ctrl.frozen_units.add(u_scope)
@@ -1002,6 +1005,7 @@ class TestPhase1CDBusWakeAndDoctor(unittest.TestCase):
             be.register_app(200, "app-kitty-200.scope")
             ctrl.on_focus_changed(200, "kitty", False)
             self.assertIn(u_scope, ctrl._pending_timers)
+            orig_scope_timer = ctrl._pending_timers[u_scope]
 
             idle_callbacks: list[tuple[Any, tuple[Any, ...]]] = []
 
@@ -1020,7 +1024,9 @@ class TestPhase1CDBusWakeAndDoctor(unittest.TestCase):
                 self.assertNotEqual(lookup_threads[0], main_tid)
                 for fn, args in idle_callbacks:
                     fn(*args)
-                self.assertNotIn(u_scope, ctrl._pending_timers)
+                self.assertIn(u_scope, ctrl._ipc_cooldown_until)
+                self.assertIn(u_scope, ctrl._pending_timers)
+                self.assertNotEqual(ctrl._pending_timers[u_scope], orig_scope_timer)
 
                 # 2. Frozen Flatpak scope woken via xembedsniproxy click
                 idle_callbacks.clear()
